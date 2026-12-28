@@ -1,9 +1,9 @@
-//! The slice: a box, cylinder or sphere, its surfaces and its handles.
+//! One shape: a box, cylinder or sphere, its surfaces, distances and handles.
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use crate::camera::{dot, sub};
-use crate::surface::{Kind, Surface};
+use crate::surface::Surface;
 
 /// A box thinner than twice this along an axis is one slice there.
 pub const THIN: f64 = 0.75;
@@ -16,6 +16,17 @@ pub enum Solid {
     Cylinder,
     /// All three half sizes are its radius.
     Sphere,
+}
+
+impl Solid {
+    /// How many of the half sizes, from the first, are its radius.
+    pub fn round_axes(self) -> usize {
+        match self {
+            Solid::Box => 0,
+            Solid::Cylinder => 2,
+            Solid::Sphere => 3,
+        }
+    }
 }
 
 /// The slice: a shape that fills a box, given by a center, three half sizes along its own axes, a turn about the
@@ -81,17 +92,21 @@ impl Preset {
     }
 }
 
-impl Default for SliceBox {
-    fn default() -> Self {
-        Preset::Block.slice_box()
-    }
-}
-
 fn add(p: [f64; 3], q: [f64; 3], k: f64) -> [f64; 3] {
     [p[0] + k * q[0], p[1] + k * q[1], p[2] + k * q[2]]
 }
 
 impl SliceBox {
+    /// Turns it into another kind of shape of about the same size.
+    pub fn change(&mut self, solid: Solid) {
+        self.solid = solid;
+        let round = solid.round_axes();
+        if round > 0 {
+            let mean = self.half[..round].iter().sum::<f64>() / round as f64;
+            self.half[..round].fill(mean.max(MIN_RADIUS));
+        }
+    }
+
     /// The box's own axes: its width, depth and height directions.
     pub fn axes(&self) -> [[f64; 3]; 3] {
         let (sa, ca) = self.turn.sin_cos();
@@ -106,44 +121,60 @@ impl SliceBox {
     /// The sharp edges: a box's twelve, a cylinder's two rims, none on a
     /// sphere.
     pub fn edges(&self) -> Vec<Vec<[f64; 3]>> {
-        let a = self.axes();
+        match self.solid {
+            Solid::Box => (0..12)
+                .map(|k| {
+                    let (i, u, v) = (k / 4, (k / 4 + 1) % 3, (k / 4 + 2) % 3);
+                    let mut s = [0.0; 3];
+                    s[u] = if k & 1 == 0 { -1.0 } else { 1.0 };
+                    s[v] = if k & 2 == 0 { -1.0 } else { 1.0 };
+                    self.curve(|t| {
+                        s[i] = 2.0 * t - 1.0;
+                        s
+                    })
+                })
+                .collect(),
+            Solid::Cylinder => [-1.0, 1.0].map(|z| self.ring(2, 1.0, z)).into(),
+            Solid::Sphere => Vec::new(),
+        }
+    }
+
+    /// A few lines that show where the shape is, also when most of it has been
+    /// cut away.
+    pub fn guides(&self) -> Vec<Vec<[f64; 3]>> {
+        let mut out = self.edges();
         match self.solid {
             Solid::Box => {}
-            Solid::Cylinder => {
-                const N: usize = 192;
-                let rim = |h: f64| {
-                    let d = Surface::disc(Kind::Face, add(self.center, a[2], h), a, self.half[0]);
-                    (0..=N)
-                        .map(|i| d.at([TAU * i as f64 / N as f64, self.half[0]]))
-                        .collect()
-                };
-                return vec![rim(-self.half[2]), rim(self.half[2])];
-            }
-            Solid::Sphere => return Vec::new(),
-        }
-        let corner = |s: [f64; 3]| {
-            let mut p = self.center;
-            for i in 0..3 {
-                p = add(p, a[i], s[i] * self.half[i]);
-            }
-            p
-        };
-        let mut out = Vec::new();
-        for i in 0..3 {
-            let (u, v) = ((i + 1) % 3, (i + 2) % 3);
-            for su in [-1.0, 1.0] {
-                for sv in [-1.0, 1.0] {
-                    let mut lo = [0.0; 3];
-                    lo[i] = -1.0;
-                    lo[u] = su;
-                    lo[v] = sv;
-                    let mut hi = lo;
-                    hi[i] = 1.0;
-                    out.push(vec![corner(lo), corner(hi)]);
-                }
-            }
+            Solid::Cylinder => out.extend((0..4).map(|k| {
+                let (y, x) = (k as f64 * FRAC_PI_2).sin_cos();
+                self.curve(|t| [x, y, 2.0 * t - 1.0])
+            })),
+            Solid::Sphere => out.extend((0..3).map(|i| self.ring(i, 1.0, 0.0))),
         }
         out
+    }
+
+    /// A curve through points given in units of the half sizes, for t in 0..1.
+    fn curve(&self, mut at: impl FnMut(f64) -> [f64; 3]) -> Vec<[f64; 3]> {
+        const N: usize = 192;
+        let a = self.axes();
+        (0..=N)
+            .map(|i| {
+                let s = at(i as f64 / N as f64);
+                (0..3).fold(self.center, |p, k| add(p, a[k], s[k] * self.half[k]))
+            })
+            .collect()
+    }
+
+    /// A ring about `axis`, at height `z` along it.
+    fn ring(&self, axis: usize, radius: f64, z: f64) -> Vec<[f64; 3]> {
+        self.curve(|t| {
+            let (sin, cos) = (t * TAU).sin_cos();
+            let mut s = [z; 3];
+            s[(axis + 1) % 3] = radius * cos;
+            s[(axis + 2) % 3] = radius * sin;
+            s
+        })
     }
 }
 
@@ -162,9 +193,9 @@ pub enum Handle {
 
 /// How far from the origin the box may reach or move.
 pub const REACH: f64 = 11.0;
-const MOVE_LIMIT: f64 = 9.0;
+pub const MOVE_LIMIT: f64 = 9.0;
 /// The smallest a cylinder or sphere can get.
-const MIN_RADIUS: f64 = 0.5;
+pub const MIN_RADIUS: f64 = 0.5;
 
 impl SliceBox {
     /// Where each handle sits (world units): face handles just outside the
@@ -206,11 +237,7 @@ impl SliceBox {
     /// reach past [`REACH`]. On a round side this changes the radius instead,
     /// and the center stays.
     pub fn push(&mut self, axis: usize, sign: f64, d: f64) {
-        let round = match self.solid {
-            Solid::Box => 0,
-            Solid::Cylinder => 2,
-            Solid::Sphere => 3,
-        };
+        let round = self.solid.round_axes();
         if axis < round {
             let radius = self.half[0];
             let room = self.axes()[..round]
@@ -242,18 +269,15 @@ impl SliceBox {
     }
 }
 
-/// The surfaces that show the function, seen from `eye`: the outside, and the
-/// planes through the origin where they lie inside. A box or cylinder thinner
-/// than 2 [`THIN`] along an axis is a single slice.
-pub fn surfaces(b: &SliceBox, eye: [f64; 3]) -> Vec<Surface> {
-    match b.solid {
-        Solid::Box => box_surfaces(b, eye),
-        Solid::Cylinder => cylinder_surfaces(b, eye),
-        Solid::Sphere => sphere_surfaces(b),
-    }
+/// What a shape draws.
+#[derive(Debug, Default)]
+pub struct Surfaces {
+    pub outer: Vec<Surface>,
+    /// The planes through the origin along the shape's axes, inside it.
+    pub middle: Vec<Surface>,
 }
 
-/// How far inside the slice a plane through the origin must be to show.
+/// How far inside the shape a plane through the origin must be to show.
 const MARGIN: f64 = 0.6;
 
 /// Axis `i` last, after the two across it.
@@ -261,83 +285,169 @@ fn across(a: &[[f64; 3]; 3], i: usize) -> [[f64; 3]; 3] {
     [a[(i + 1) % 3], a[(i + 2) % 3], a[i]]
 }
 
-/// A flat side at `d` from the centre along `axis`: towards `eye` or away?
-fn side(b: &SliceBox, axis: [f64; 3], d: f64, eye: [f64; 3]) -> Kind {
-    if d.signum() * (dot(sub(eye, b.center), axis) - d) > 0.0 {
-        Kind::Face
-    } else {
-        Kind::Back
+impl SliceBox {
+    /// Its half sizes, with 0 along an axis where it is so thin that it is a
+    /// single slice.
+    fn solid_half(&self) -> [f64; 3] {
+        self.half.map(|h| if h < THIN { 0.0 } else { h })
+    }
+
+    /// Whether this is a flat slice, with a surface but no inside.
+    pub fn is_sheet(&self) -> bool {
+        match self.solid {
+            Solid::Box => self.solid_half().contains(&0.0),
+            Solid::Cylinder => self.solid_half()[2] == 0.0,
+            Solid::Sphere => false,
+        }
+    }
+
+    pub fn surfaces(&self) -> Surfaces {
+        match self.solid {
+            Solid::Box => self.box_surfaces(),
+            Solid::Cylinder => self.cylinder_surfaces(),
+            Solid::Sphere => self.sphere_surfaces(),
+        }
+    }
+
+    fn box_surfaces(&self) -> Surfaces {
+        let a = self.axes();
+        let half = self.solid_half();
+        let mut out = Surfaces::default();
+        for i in 0..3 {
+            let (u, v) = ((i + 1) % 3, (i + 2) % 3);
+            if half[u] == 0.0 || half[v] == 0.0 {
+                continue;
+            }
+            let plane = |d: f64| {
+                let c = add(self.center, a[i], d);
+                Surface::flat(c, across(&a, i), [half[u], half[v]])
+            };
+            if half[i] == 0.0 {
+                out.outer.push(plane(0.0));
+                continue;
+            }
+            out.outer.extend([plane(-half[i]), plane(half[i])]);
+            let origin = -dot(self.center, a[i]);
+            if origin.abs() < half[i] - MARGIN {
+                out.middle.push(plane(origin));
+            }
+        }
+        out
+    }
+
+    fn cylinder_surfaces(&self) -> Surfaces {
+        let a = self.axes();
+        let (radius, h) = (self.half[0], self.solid_half()[2]);
+        let disc = |d: f64| Surface::disc(add(self.center, a[2], d), a, radius);
+        let mut out = Surfaces::default();
+        if h == 0.0 {
+            out.outer.push(disc(0.0));
+            return out;
+        }
+        out.outer = vec![Surface::tube(self.center, a, radius, h), disc(-h), disc(h)];
+        let origin = a.map(|axis| -dot(self.center, axis));
+        if origin[2].abs() < h - MARGIN {
+            out.middle.push(disc(origin[2]));
+        }
+        // The two planes along the axis cut the cylinder in rectangles.
+        for i in 0..2 {
+            if origin[i].abs() < radius - MARGIN {
+                let c = add(self.center, a[i], origin[i]);
+                let w = (radius * radius - origin[i] * origin[i]).sqrt();
+                let axes = [a[1 - i], a[2], a[i]];
+                out.middle.push(Surface::flat(c, axes, [w, h]));
+            }
+        }
+        out
+    }
+
+    fn sphere_surfaces(&self) -> Surfaces {
+        let a = self.axes();
+        let radius = self.half[0];
+        let mut out = Surfaces::default();
+        out.outer.push(Surface::ball(self.center, a, radius));
+        for i in 0..3 {
+            let d = -dot(self.center, a[i]);
+            if d.abs() < radius - MARGIN {
+                let r = (radius * radius - d * d).sqrt();
+                let c = add(self.center, a[i], d);
+                out.middle.push(Surface::disc(c, across(&a, i), r));
+            }
+        }
+        out
+    }
+
+    /// Its distance function, with the axes worked out once.
+    pub fn distance(&self) -> Distance {
+        Distance {
+            solid: self.solid,
+            center: self.center,
+            axes: self.axes(),
+            half: self.solid_half(),
+        }
+    }
+
+    /// A box around it, along x, y and z.
+    pub fn bounds(&self) -> [[f64; 3]; 2] {
+        let a = self.axes();
+        let reach: [f64; 3] =
+            std::array::from_fn(|k| (0..3).map(|i| a[i][k].abs() * self.half[i]).sum());
+        [add(self.center, reach, -1.0), add(self.center, reach, 1.0)]
     }
 }
 
-fn box_surfaces(b: &SliceBox, eye: [f64; 3]) -> Vec<Surface> {
-    let a = b.axes();
-    let thin = b.half.map(|h| h < THIN);
-    let mut out = Vec::new();
-    for i in 0..3 {
-        let (u, v) = ((i + 1) % 3, (i + 2) % 3);
-        if thin[u] || thin[v] {
-            continue;
-        }
-        let plane = |d: f64, kind| {
-            let c = add(b.center, a[i], d);
-            Surface::flat(kind, c, across(&a, i), [b.half[u], b.half[v]])
+/// How far a point is from a shape: negative inside, positive outside.
+#[derive(Debug, Clone, Copy)]
+pub struct Distance {
+    solid: Solid,
+    center: [f64; 3],
+    axes: [[f64; 3]; 3],
+    half: [f64; 3],
+}
+
+impl Distance {
+    /// The distance, and the direction in which it grows.
+    pub fn at(&self, p: [f64; 3]) -> (f64, [f64; 3]) {
+        let away = sub(p, self.center);
+        let q = self.axes.map(|a| dot(a, away));
+        let (d, g) = match self.solid {
+            Solid::Box => {
+                let (d, g) = block(q.map(f64::abs), self.half);
+                (d, std::array::from_fn(|i| g[i].copysign(q[i])))
+            }
+            Solid::Cylinder => {
+                // A box again, in (distance from the axis, height).
+                let r = q[0].hypot(q[1]);
+                let (d, g) = block([r, q[2].abs()], [self.half[0], self.half[2]]);
+                let k = g[0] / r.max(1e-12);
+                (d, [k * q[0], k * q[1], g[1].copysign(q[2])])
+            }
+            Solid::Sphere => {
+                let r = dot(q, q).sqrt();
+                (r - self.half[0], q.map(|c| c / r.max(1e-12)))
+            }
         };
-        if thin[i] {
-            out.push(plane(0.0, Kind::Face));
-            continue;
-        }
-        for d in [-b.half[i], b.half[i]] {
-            out.push(plane(d, side(b, a[i], d, eye)));
-        }
-        let origin = -dot(b.center, a[i]);
-        if origin.abs() < b.half[i] - MARGIN {
-            out.push(plane(origin, Kind::Middle));
-        }
+        let a = &self.axes;
+        (
+            d,
+            std::array::from_fn(|i| g[0] * a[0][i] + g[1] * a[1][i] + g[2] * a[2][i]),
+        )
     }
-    out
 }
 
-fn cylinder_surfaces(b: &SliceBox, eye: [f64; 3]) -> Vec<Surface> {
-    let a = b.axes();
-    let (radius, h) = (b.half[0], b.half[2]);
-    let disc = |d: f64, kind| Surface::disc(kind, add(b.center, a[2], d), a, radius);
-    if h < THIN {
-        return vec![disc(0.0, Kind::Face)];
+/// The distance from a box about the origin to `q`, in its positive corner.
+fn block<const N: usize>(q: [f64; N], half: [f64; N]) -> (f64, [f64; N]) {
+    let d: [f64; N] = std::array::from_fn(|i| q[i] - half[i]);
+    let out = d.map(|c| c.max(0.0));
+    let far = out.iter().map(|c| c * c).sum::<f64>().sqrt();
+    if far > 0.0 {
+        return (far, out.map(|c| c / far));
     }
-    let mut out = vec![Surface::tube(b.center, a, radius, h)];
-    for d in [-h, h] {
-        out.push(disc(d, side(b, a[2], d, eye)));
-    }
-    let origin = a.map(|axis| -dot(b.center, axis));
-    if origin[2].abs() < h - MARGIN {
-        out.push(disc(origin[2], Kind::Middle));
-    }
-    // The two planes along the axis cut the cylinder in rectangles.
-    for i in 0..2 {
-        if origin[i].abs() < radius - MARGIN {
-            let c = add(b.center, a[i], origin[i]);
-            let w = (radius * radius - origin[i] * origin[i]).sqrt();
-            let axes = [a[1 - i], a[2], a[i]];
-            out.push(Surface::flat(Kind::Middle, c, axes, [w, h]));
-        }
-    }
-    out
-}
-
-fn sphere_surfaces(b: &SliceBox) -> Vec<Surface> {
-    let a = b.axes();
-    let radius = b.half[0];
-    let mut out = vec![Surface::ball(b.center, a, radius)];
-    for i in 0..3 {
-        let d = -dot(b.center, a[i]);
-        if d.abs() < radius - MARGIN {
-            let r = (radius * radius - d * d).sqrt();
-            let c = add(b.center, a[i], d);
-            out.push(Surface::disc(Kind::Middle, c, across(&a, i), r));
-        }
-    }
-    out
+    // Inside: the nearest face.
+    let near = (0..N).max_by(|&i, &j| d[i].total_cmp(&d[j])).unwrap_or(0);
+    let mut g = [0.0; N];
+    g[near] = 1.0;
+    (d[near], g)
 }
 
 #[cfg(test)]
@@ -366,7 +476,7 @@ mod tests {
 
     #[test]
     fn turning_wraps_and_tilting_stops_at_upright() {
-        let mut b = SliceBox::default();
+        let mut b = Preset::Block.slice_box();
         b.rotate(4.0, 3.0);
         assert!(b.turn > -PI && b.turn <= PI);
         assert!((b.turn - (4.0 - TAU)).abs() < 1e-12);
@@ -385,6 +495,12 @@ mod tests {
         b.push(2, 1.0, -100.0);
         assert_eq!(b.half, [MIN_RADIUS; 3]);
 
+        let mut b = Preset::Upright.slice_box();
+        b.change(Solid::Cylinder);
+        assert_eq!(b.half, [3.5, 3.5, 5.0]);
+        b.change(Solid::Sphere);
+        assert_eq!(b.half, [4.0; 3]);
+
         let mut b = Preset::Cylinder.slice_box();
         b.push(0, 1.0, 1.0);
         assert_eq!(b.half, [5.5, 5.5, 4.0]);
@@ -393,39 +509,49 @@ mod tests {
         assert_eq!((b.half, b.center), ([5.5, 5.5, 4.5], [0.0, 0.0, 0.5]));
     }
 
-    /// Planes through the origin go through it and stay inside the shape,
-    /// also when the shape is moved and turned.
+    /// Surfaces are where the distance is zero, planes through the origin go
+    /// through it and stay inside; also when the shape is moved and turned.
     #[test]
-    fn surfaces_lie_on_or_inside_the_shape() {
-        for preset in [Preset::Block, Preset::Cylinder, Preset::Sphere] {
+    fn surfaces_and_distances_agree() {
+        for preset in Preset::ALL {
             let mut b = preset.slice_box();
             b.shift([1.0, -2.0, 0.5]);
             b.rotate(0.7, 0.4);
-            let a = b.axes();
-            let all = surfaces(&b, [20.0, 5.0, 9.0]);
-            let middles = all.iter().filter(|s| s.kind == Kind::Middle).count();
-            assert_eq!(middles, 3, "{preset:?}");
-            for s in &all {
-                let mix = |[lo, hi]: [f64; 2], k: usize| lo + (hi - lo) * k as f64 / 12.0;
-                for i in 0..=12 {
-                    for j in 0..=12 {
-                        let p = s.at([mix(s.range_u, i), mix(s.range_v, j)]);
-                        let q = a.map(|axis| dot(sub(p, b.center), axis));
-                        // 1 on the outside of the shape, less within.
-                        let k: [f64; 3] = std::array::from_fn(|i| (q[i] / b.half[i]).abs());
-                        let out = match b.solid {
-                            Solid::Box => k[0].max(k[1]).max(k[2]),
-                            Solid::Cylinder => k[0].hypot(k[1]).max(k[2]),
-                            Solid::Sphere => dot(k, k).sqrt(),
-                        };
-                        assert!(out < 1.0 + 1e-9, "{preset:?} {s:?}");
-                        if s.kind == Kind::Middle {
-                            let nearest = a.iter().map(|n| dot(p, *n).abs());
-                            assert!(nearest.fold(9.0, f64::min) < 1e-9);
-                        } else {
-                            assert!(out > 1.0 - 1e-9, "{preset:?} {s:?}");
-                        }
-                    }
+            let (all, d, a) = (b.surfaces(), b.distance(), b.axes());
+            assert_eq!(b.is_sheet(), all.middle.is_empty(), "{preset:?}");
+            for p in all.outer.iter().flat_map(|s| s.mesh().points) {
+                assert!(d.at(p).0.abs() < 1e-9, "{preset:?}");
+            }
+            for p in all.middle.iter().flat_map(|s| s.mesh().points) {
+                assert!(d.at(p).0 < 1e-9, "{preset:?}");
+                let nearest = a.iter().map(|n| dot(p, *n).abs());
+                assert!(nearest.fold(9.0, f64::min) < 1e-9);
+            }
+            for p in b.edges().concat() {
+                assert!(b.is_sheet() || d.at(p).0.abs() < 1e-9, "{preset:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn distances_grow_as_they_say() {
+        for preset in Preset::ALL {
+            let mut b = preset.slice_box();
+            b.rotate(0.7, 0.4);
+            let d = b.distance();
+            for p in [
+                [9.0, 7.0, 8.0],
+                [1.0, 2.0, 0.7],
+                [0.3, -6.5, 1.0],
+                [2.0, 1.0, 9.0],
+            ] {
+                let (_, g) = d.at(p);
+                assert!((dot(g, g) - 1.0).abs() < 1e-9, "{preset:?}");
+                for k in 0..3 {
+                    let mut q = p;
+                    q[k] += 1e-6;
+                    let slope = (d.at(q).0 - d.at(p).0) / 1e-6;
+                    assert!((slope - g[k]).abs() < 1e-4, "{preset:?} {p:?}");
                 }
             }
         }

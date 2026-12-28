@@ -28,7 +28,7 @@ impl Default for Camera {
     }
 }
 
-const NEAR: f64 = 0.05;
+pub const NEAR: f64 = 0.05;
 const FAR: f64 = 1000.0;
 const MAX_PITCH: f64 = PI / 2.0 - 0.02;
 
@@ -48,7 +48,7 @@ impl Camera {
         self.pitch = (self.pitch + dy_px * 0.008).clamp(-MAX_PITCH, MAX_PITCH);
     }
 
-    /// Zooms towards the target: `factor` > 1 comes closer.
+    /// Zooms toward the target: `factor` > 1 comes closer.
     pub fn zoom(&mut self, factor: f64) {
         self.distance = (self.distance / factor).clamp(0.5, 500.0);
     }
@@ -62,7 +62,7 @@ impl Camera {
         }
     }
 
-    /// Unit vectors: right, up and forward (from the eye towards the target).
+    /// Unit vectors: right, up and forward (from the eye toward the target).
     fn basis(&self) -> ([f64; 3], [f64; 3], [f64; 3]) {
         let e = self.eye();
         let f = normalize(sub(self.target, e));
@@ -99,10 +99,23 @@ impl Camera {
         m
     }
 
+    /// The unit vector from the eye through a point on screen, in a view
+    /// `size` pixels large.
+    pub fn ray(&self, at: [f64; 2], size: [f64; 2]) -> [f64; 3] {
+        let (right, up, forward) = self.basis();
+        let k = 2.0 * (self.fov_y / 2.0).tan() / size[1];
+        let x = (at[0] - size[0] / 2.0) * k;
+        let y = (size[1] / 2.0 - at[1]) * k;
+        normalize(std::array::from_fn(|i| {
+            forward[i] + x * right[i] + y * up[i]
+        }))
+    }
+
     /// Precomputes the projection for a view `size` pixels wide and tall.
     pub fn projector(&self, size: [f64; 2]) -> Projector {
         Projector {
             m: self.view_proj(size[0] / size[1]),
+            scale: size[1] / 2.0 / (self.fov_y / 2.0).tan(),
             size,
         }
     }
@@ -112,27 +125,35 @@ impl Camera {
 #[derive(Debug, Clone, Copy)]
 pub struct Projector {
     m: [[f32; 4]; 4],
+    scale: f64,
     size: [f64; 2],
 }
 
 impl Projector {
-    /// Screen position (pixels, y down) and depth (0 near … 1 far) of `p`;
-    /// `None` in front of the near plane or behind the camera.
-    pub fn project(&self, p: [f64; 3]) -> Option<([f64; 2], f64)> {
+    /// Screen position (pixels, y down) of `p`, and its distance in front of
+    /// the eye. Only means something where [`Projector::clearance`] is positive.
+    pub fn place(&self, p: [f64; 3]) -> ([f64; 2], f64) {
         let m = &self.m;
         let row = |r: usize| (0..3).map(|c| m[c][r] as f64 * p[c]).sum::<f64>() + m[3][r] as f64;
         let w = row(3);
-        if w < NEAR {
-            return None;
-        }
-        let (x, y, z) = (row(0) / w, row(1) / w, row(2) / w);
-        Some((
+        let (x, y) = (row(0) / w, row(1) / w);
+        (
             [
                 (x + 1.0) / 2.0 * self.size[0],
                 (1.0 - y) / 2.0 * self.size[1],
             ],
-            z,
-        ))
+            w,
+        )
+    }
+
+    /// How many pixels one unit of length covers, `w` in front of the eye.
+    pub fn points_per_unit(&self, w: f64) -> f64 {
+        self.scale / w
+    }
+
+    /// Screen position of `p`, or `None` behind the near plane.
+    pub fn project(&self, p: [f64; 3]) -> Option<[f64; 2]> {
+        (self.clearance(p) > 0.0).then(|| self.place(p).0)
     }
 
     /// How far in front of the near plane `p` is (positive where it can be
@@ -159,4 +180,19 @@ pub fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 pub fn normalize(a: [f64; 3]) -> [f64; 3] {
     let n = dot(a, a).sqrt();
     [a[0] / n, a[1] / n, a[2] / n]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_ray_goes_through_what_is_drawn_there() {
+        let (camera, size) = (Camera::default(), [900.0, 600.0]);
+        let p = [3.0, -2.0, 1.5];
+        let at = camera.projector(size).project(p).unwrap();
+        let away = sub(p, camera.eye());
+        let dir = camera.ray(at, size);
+        assert!((dot(dir, normalize(away)) - 1.0).abs() < 1e-9);
+    }
 }

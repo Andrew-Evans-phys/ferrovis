@@ -1,5 +1,5 @@
 // The wgpu stage: the scene pass draws a pane's
-// tessellated shapes offscreen, then a bright pass, two blur layers and a
+// triangles offscreen, then a bright pass, two blur layers and a
 // composite add a gentle bloom.
 //
 // Colors stay in egui's convention throughout: premultiplied, gamma-encoded
@@ -14,15 +14,28 @@ struct SceneOut {
 };
 
 @vertex
-fn vs_scene(@location(0) pos: vec2<f32>, @location(1) color: vec4<f32>) -> SceneOut {
+fn vs_seen(@location(0) pos: vec3<f32>, @location(1) seen: vec4<f32>) -> SceneOut {
     var out: SceneOut;
-    out.pos = vec4<f32>(pos, 0.0, 1.0);
-    out.color = color;
+    out.pos = vec4<f32>(pos, 1.0);
+    out.color = seen;
     return out;
 }
 
+@vertex
+fn vs_hidden(@location(0) pos: vec3<f32>, @location(2) hidden: vec4<f32>) -> SceneOut {
+    var out: SceneOut;
+    out.pos = vec4<f32>(pos, 1.0);
+    out.color = hidden;
+    return out;
+}
+
+// Where a function is undefined its wash is fully transparent. There is no
+// surface there, so it must not hide what is behind.
 @fragment
 fn fs_scene(input: SceneOut) -> @location(0) vec4<f32> {
+    if input.color.a <= 0.0 {
+        discard;
+    }
     return input.color;
 }
 

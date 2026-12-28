@@ -1,129 +1,367 @@
-//! The block itself: a function drawn on a box, cylinder or sphere.
+//! The picture: a function drawn on the combined shapes.
 //!
-//! Why this needs no depth buffer: the shapes are convex, so the parts turned
-//! towards the eye never overlap on screen. Drawing the washes first and the
-//! lines over them is always the right order.
+//! It is made in three steps, each kept until something it depends on changes:
+//! the skin (from the shapes), the paint on it (from the function, time and
+//! style), and the triangles on screen (from the camera).
 
-use eframe::egui::{Rect, Shape};
+use std::collections::HashMap;
+use std::sync::Arc;
 
-use crate::camera::Camera;
-use crate::contour::contour_lines;
-use crate::draw::{color, line3, split_line, wash};
-use crate::field::{Scale, river_color, wash_color};
+use eframe::egui::{Color32, Vec2};
+
+use crate::camera::{Camera, dot, sub};
+use crate::draw::{Canvas, Pen, color};
+use crate::fade::{self, Crowd};
+use crate::field::Scale;
+use crate::mesh::{Mesh, Point, between, join};
 use crate::palette;
-use crate::slicebox::{SliceBox, surfaces};
-use crate::surface::{Kind, Surface};
+use crate::parallel;
+use crate::scene::{Part, Skin, skin};
+use crate::stage::StageMesh;
+use crate::style::{PALETTES, Style};
+use crate::vectors::{Content, Drawn, Place, Shown, Source, Vectors, strokes};
 
-/// The two looks from ferrodesic.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Look {
-    /// The Curvature tab: strong wash, a few pale contours.
-    Curvature,
-    /// The River tab: faint wash, more and brighter coloured contours, also on the
-    /// planes through the origin.
-    River,
+/// Everything the picture depends on, except for the function itself: `edit`
+/// has to change with it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct View {
+    pub parts: Vec<Part>,
+    pub camera: Camera,
+    pub style: Style,
+    pub t: f64,
+    pub scale: Scale,
+    pub edit: u64,
+    pub vectors: Vectors,
+    /// The range of the vector field's strength.
+    pub strength: Scale,
+    /// The clock of the pulses on streamlines.
+    pub flow: f64,
 }
 
-/// Cells per side of a wash, and of the contour grid. Raise them for
-/// functions with fine detail; the cost grows with the square.
-const WASH_CELLS: usize = 48;
-const CONTOUR_CELLS: usize = 96;
+/// The function's colors and contours on a skin.
+struct Paint {
+    colors: Vec<Color32>,
+    lines: Vec<(Vec<Point>, Pen)>,
+}
 
-/// The shapes for `f` on box `b`, ready for `StageMesh::tessellate`.
-pub fn block_shapes(
-    camera: &Camera,
-    rect: Rect,
-    b: &SliceBox,
-    f: &dyn Fn([f64; 3]) -> f64,
-    scale: Scale,
-    look: Look,
-) -> Vec<Shape> {
-    let pr = camera.projector([rect.width() as f64, rect.height() as f64]);
-    let eye = camera.eye();
-    let surfaces = surfaces(b, eye);
-    // Positive on what is turned towards the eye.
-    let front = |s: &Surface, q: [f64; 2]| match s.kind {
-        Kind::Round => s.facing(q, eye),
-        Kind::Face => 1.0,
-        Kind::Back | Kind::Middle => -1.0,
-    };
-    let mut out = Vec::new();
+type PaintKey = (Style, f64, Scale, u64, Shown, Source);
+type StrokesKey = (Vectors, f64, Scale, u64);
+type MeshKey = (Camera, Vec2, f32, f64);
 
-    // Wash opacity, and how many contours on each side of zero.
-    let (wash_alpha, levels) = match look {
-        Look::Curvature => (0.4, 2),
-        Look::River => (0.1, 3),
-    };
-    let paint = |level: f64| match look {
-        Look::Curvature => wash_color(level),
-        Look::River => river_color(level),
-    };
+/// The last picture, and what it was made from.
+#[derive(Default)]
+pub struct Picture {
+    skin: Option<(Vec<Part>, Skin)>,
+    paint: Option<(PaintKey, Paint)>,
+    strokes: Option<StrokesKey>,
+    /// The shapes have changed since the strokes were laid out.
+    moved: bool,
+    crowd: Crowd,
+    /// 1 where the vector field has the shapes to itself, 0 where the surface
+    /// is painted, and between them on the way.
+    clear: f32,
+    /// 1 while pulses run along streamlines.
+    flowing: f32,
+    /// Something is still on its way, so there should be another frame soon.
+    pub moving: bool,
+    mesh: Option<(MeshKey, Arc<StageMesh>)>,
+}
 
-    // 1. The washes, on what is turned towards us.
-    for s in &surfaces {
-        if !matches!(s.kind, Kind::Face | Kind::Round) {
-            continue;
+impl Picture {
+    /// The picture of `content`, `size` points large, `seconds` after the last
+    /// one.
+    pub fn update(
+        &mut self,
+        view: &View,
+        size: Vec2,
+        pixels_per_point: f32,
+        content: &Content,
+        seconds: f32,
+    ) -> Arc<StageMesh> {
+        if !matches!(&self.skin, Some((parts, _)) if *parts == view.parts) {
+            self.skin = Some((view.parts.clone(), skin(&view.parts)));
+            self.paint = None;
+            self.moved = true;
         }
-        wash(
-            &mut out,
-            &pr,
-            rect,
-            s,
-            s.cells(WASH_CELLS),
-            |q| front(s, q),
-            |p| {
-                let v = f(p);
-                // Where f is undefined, draw nothing.
-                let alpha = if v.is_finite() { wash_alpha } else { 0.0 };
-                color(paint(scale.level(v)), alpha)
-            },
+        let skin = &self.skin.as_ref().expect("made above").1;
+
+        let (v, t) = (view.vectors, view.t);
+        let (shown, source) = if v.on {
+            (v.shown, v.source)
+        } else {
+            (Shown::Function, Source::Typed)
+        };
+        let nothing = shown == Shown::Nothing;
+        let before = (self.clear, self.flowing);
+        fade::approach(&mut self.clear, nothing as u8 as f32, seconds);
+        fade::approach(&mut self.flowing, v.flow as u8 as f32, seconds);
+        self.moving = before != (self.clear, self.flowing);
+        // The function stays until its surface has faded.
+        let shown = if nothing && self.clear < 1.0 {
+            Shown::Function
+        } else {
+            shown
+        };
+        // f is the same whatever the field is.
+        let source = match shown {
+            Shown::Nothing | Shown::Function => Source::Typed,
+            _ => source,
+        };
+        let key = (view.style, t, view.scale, view.edit, shown, source);
+        if !matches!(&self.paint, Some((k, _)) if *k == key) {
+            let of = Vectors { shown, ..v };
+            let f = |p| content.scalar(&of, p, t);
+            self.paint = Some((key, paint(skin, f, view.scale, &view.style)));
+            self.mesh = None;
+        }
+        let paint = &self.paint.as_ref().expect("made above").1;
+
+        let key = (v, t, view.strength, view.edit);
+        if self.moved || self.strokes != Some(key) {
+            // Only the shapes or the time are different.
+            let steady =
+                matches!(self.strokes, Some(k) if (k.0, k.2, k.3) == (key.0, key.2, key.3));
+            let strokes = if v.on {
+                let before = if steady {
+                    self.crowd.ids()
+                } else {
+                    HashMap::new()
+                };
+                let f = |p| content.vector(v.source, p, t);
+                strokes(&v, &view.parts, view.strength, &before, f)
+            } else {
+                Vec::new()
+            };
+            self.moved = false;
+            // The source as well as the text makes it another field.
+            let field = 2 * view.edit + (v.source == Source::Gradient) as u64;
+            self.crowd.replace(strokes, field, !steady);
+            self.strokes = Some(key);
+            self.mesh = None;
+        }
+        self.moving |= self.crowd.advance(seconds);
+        if self.moving {
+            self.mesh = None;
+        }
+
+        let key = (view.camera, size, pixels_per_point, view.flow);
+        if let Some((k, mesh)) = &self.mesh
+            && *k == key
+        {
+            return Arc::clone(mesh);
+        }
+        let pr = view.camera.projector([size.x as f64, size.y as f64]);
+        let mut canvas = Canvas::new(pr, size, pixels_per_point);
+        let alone = view.parts.len() == 1;
+        draw(
+            &mut canvas,
+            skin,
+            paint,
+            &view.style,
+            alone,
+            view.camera.eye(),
+            1.0 - self.clear,
+        );
+        let through = 1.0 - (1.0 - self.clear) * view.style.surface;
+        draw_strokes(&mut canvas, &self.crowd, view, through, self.flowing);
+        let mesh = Arc::new(canvas.finish());
+        self.mesh = Some((key, Arc::clone(&mesh)));
+        mesh
+    }
+}
+
+fn paint(skin: &Skin, f: impl Fn(Point) -> f64 + Sync, scale: Scale, style: &Style) -> Paint {
+    let count = style.count as i32;
+    let levels: Vec<f64> = (-count..=count)
+        .map(|i| scale.max * i as f64 / (count as f64 + 0.5))
+        .collect();
+    let values = |m: &Mesh| -> Vec<f64> { parallel::map(&m.points, |&p| f(p)) };
+
+    let mut lines = Vec::new();
+    let mut contours = |mesh: &Mesh, values: &[f64], width, seen, hidden| {
+        let found = mesh.level_lines(&f, values, &levels, |_| false);
+        for (level, found) in levels.iter().zip(found) {
+            let c = style.ink.on(style.color(scale.level(*level)));
+            let pen = Pen {
+                width,
+                seen: color(c, seen),
+                hidden: color(c, hidden),
+            };
+            lines.extend(found.into_iter().map(|l| (l, pen)));
+        }
+    };
+    let outer = values(&skin.outer);
+    if style.contours > 0.0 || style.hidden > 0.0 {
+        contours(
+            &skin.outer,
+            &outer,
+            style.width,
+            style.contours,
+            style.hidden,
         );
     }
-
-    // 2. The edges, and the outline of what is round.
-    let (edge, edge_alpha) = match look {
-        Look::Curvature => (palette::GRID_GRAY, 0.35),
-        Look::River => (palette::TEXT, 0.85),
-    };
-    for e in b.edges() {
-        line3(&mut out, &pr, rect, &e, 1.5, color(edge, edge_alpha));
+    if style.inner > 0.0 {
+        let inner = values(&skin.middle);
+        let width = 0.6 * style.width;
+        contours(&skin.middle, &inner, width, style.inner, style.inner);
     }
-    for s in surfaces.iter().filter(|s| s.kind == Kind::Round) {
-        let outline = contour_lines(s, s.cells(CONTOUR_CELLS), &[0.0], |q| front(s, q));
-        for line in outline.iter().flat_map(|(_, lines)| lines) {
-            let pts: Vec<_> = line.iter().map(|q| s.at(*q)).collect();
-            line3(&mut out, &pr, rect, &pts, 1.5, color(edge, edge_alpha));
+    let colors = (outer.iter())
+        .map(|&v| {
+            let level = scale.level(v);
+            // Where f is undefined, draw nothing.
+            let alpha = if v.is_finite() {
+                style.opacity(level)
+            } else {
+                0.0
+            };
+            color(style.color(level), alpha)
+        })
+        .collect();
+    Paint { colors, lines }
+}
+
+/// `painted` fades the paint: 1 is as it is, 0 leaves only the edges. Doing that
+/// here is a lot faster than painting again for every step.
+fn draw(
+    canvas: &mut Canvas,
+    skin: &Skin,
+    paint: &Paint,
+    style: &Style,
+    alone: bool,
+    eye: Point,
+    painted: f32,
+) {
+    if painted == 1.0 {
+        canvas.wash(&skin.outer, &paint.colors);
+    } else {
+        let colors: Vec<_> = paint.colors.iter().map(|&c| faded(c, painted)).collect();
+        canvas.wash(&skin.outer, &colors);
+    }
+    // Contours first, or they would cut the edges into dashes.
+    if painted > 0.0 {
+        for (l, pen) in &paint.lines {
+            let pen = Pen {
+                width: pen.width,
+                seen: pen.seen.gamma_multiply(painted),
+                hidden: pen.hidden.gamma_multiply(painted),
+            };
+            canvas.line(l, pen);
         }
     }
+    let surface = painted * style.surface;
+    // One shape that you can see through shows all of its edges. With several,
+    // that would be a tangle.
+    let share = if alone { 1.0 - surface.powi(2) } else { 0.25 };
+    let share = share.min(1.0 - surface.powi(4));
+    let pen = Pen {
+        width: 1.5,
+        seen: color(palette::TEXT, style.edges),
+        hidden: color(palette::TEXT, style.edges * share),
+    };
+    for e in &skin.edges {
+        canvas.line(e, pen);
+    }
+    for l in outline(skin, eye) {
+        canvas.line(&l, pen);
+    }
+}
 
-    // 3. Contours: bright on the near faces, faint on what is behind them.
-    let levels: Vec<f64> = (-levels..=levels)
-        .map(|i| scale.max * i as f64 / (levels as f64 + 0.5))
-        .collect();
-    for s in &surfaces {
-        if (look, s.kind) == (Look::Curvature, Kind::Middle) {
+/// Less of a color, but never nothing of one that was there: that would mean
+/// that there is no surface.
+fn faded(c: Color32, by: f32) -> Color32 {
+    let [r, g, b, a] = c.gamma_multiply(by).to_array();
+    Color32::from_rgba_premultiplied(r, g, b, a.max(c.a().min(1)))
+}
+
+/// `through` is how much of them you see through a surface.
+fn draw_strokes(canvas: &mut Canvas, crowd: &Crowd, view: &View, through: f32, flowing: f32) {
+    let v = &view.vectors;
+    let palette = &PALETTES[v.palette];
+    for m in &crowd.members {
+        let s = &m.stroke;
+        let grown = m.presence;
+        // On the surface, this tells the far side from the near one.
+        let through = match s.id.place {
+            Place::Inside => through,
+            Place::Surface => 0.3 * through,
+        };
+        let ink = |strength: f32, alpha: f32| {
+            let c = palette.color(2.0 * strength as f64 - 1.0);
+            let alpha = alpha * v.opacity;
+            [color(c, alpha), color(c, alpha * through)]
+        };
+        if s.id.drawn == Drawn::Arrows {
+            // Arrows grow from where they start.
+            let grow = |p: Point| between(s.start, p, grown as f64);
+            let ink = ink(s.strength[0], grown * s.alpha[0]);
+            let points: Vec<Point> = s.points.iter().map(|&p| grow(p)).collect();
+            canvas.shaded_line(&points, v.width, &vec![ink; points.len()]);
+            for (_, head) in &s.heads {
+                canvas.head(head.map(grow), ink);
+            }
             continue;
         }
-        let style = |in_front: bool| match (look, s.kind, in_front) {
-            (Look::River, Kind::Middle, _) => (0.26, 1.1),
-            (Look::Curvature, _, true) => (0.85, 2.0),
-            (Look::Curvature, _, false) => (0.25, 1.4),
-            (Look::River, _, true) => (0.95, 1.8),
-            (Look::River, _, false) => (0.2, 1.1),
-        };
-        for (value, lines) in contour_lines(s, s.cells(CONTOUR_CELLS), &levels, |q| f(s.at(q))) {
-            let c = match look {
-                Look::Curvature => palette::WHITE.mix(paint(scale.level(value)), 0.5),
-                Look::River => paint(scale.level(value)),
-            };
-            for line in lines {
-                for (in_front, piece) in split_line(&line, |q| front(s, q)) {
-                    let (alpha, width) = style(in_front);
-                    let pts: Vec<_> = piece.iter().map(|q| s.at(*q)).collect();
-                    line3(&mut out, &pr, rect, &pts, width, color(c, alpha));
-                }
+        // Streamlines draw themselves from there in both directions, with
+        // softly fading ends.
+        const SOFT: f32 = 12.0;
+        let longest = s.seed.max(s.points.len() - 1 - s.seed) as f32;
+        let reach = grown * (longest + SOFT);
+        let drawn = |i: usize| ((reach - i.abs_diff(s.seed) as f32) / SOFT).clamp(0.0, 1.0);
+        // Every line has its own beat, or all would pulse at once.
+        let beat = view.flow + s.id.chance() as f64;
+        let inks: Vec<_> = (0..s.points.len())
+            .map(|i| {
+                // Bright when a pulse gets here, then fading.
+                let since = (beat - s.clock[i] as f64).rem_euclid(1.0) as f32;
+                let pulse = 0.12 + 0.88 * (1.0 - since).powi(3);
+                ink(
+                    s.strength[i],
+                    s.alpha[i] * drawn(i) * (1.0 - flowing * (1.0 - pulse)),
+                )
+            })
+            .collect();
+        canvas.shaded_line(&s.points, v.width, &inks);
+        if flowing < 1.0 {
+            for &(i, head) in &s.heads {
+                canvas.head(
+                    head,
+                    ink(s.strength[i], s.alpha[i] * drawn(i) * (1.0 - flowing)),
+                );
             }
         }
     }
-    out
+}
+
+/// The outline of what is round: where it turns away from the eye.
+fn outline(skin: &Skin, eye: Point) -> Vec<Vec<Point>> {
+    let mesh = &skin.outer;
+    // Smooth joins can bend within a triangle's width, so theirs follows the
+    // edges between triangles. Everything else with them is flat.
+    if !skin.folds.is_empty() {
+        let segments: Vec<(u32, u32)> = skin
+            .folds
+            .iter()
+            .filter(|f| {
+                let away = sub(eye, mesh.points[f.ends[0] as usize]);
+                let [a, b] = f.normals.map(|n| dot(n, away) > 0.0);
+                a != b
+            })
+            .map(|f| (f.ends[0], f.ends[1]))
+            .collect();
+        return join(&segments)
+            .into_iter()
+            .map(|l| l.into_iter().map(|i| mesh.points[i as usize]).collect())
+            .collect();
+    }
+    let facing: Vec<f64> = (mesh.points.iter().zip(&mesh.normals))
+        .map(|(p, n)| dot(*n, sub(eye, *p)))
+        .collect();
+    // Shapes with sharp joins share no triangles, and on a flat face the
+    // normals are all the same.
+    let flat = |t: [u32; 3]| {
+        let [a, b, c] = t.map(|i| mesh.normals[i as usize]);
+        a == b && b == c
+    };
+    // No refining between vertices: the guess is already where it should be.
+    mesh.level_lines(|_| 0.0, &facing, &[0.0], flat).remove(0)
 }

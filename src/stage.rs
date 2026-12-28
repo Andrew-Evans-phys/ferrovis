@@ -4,9 +4,10 @@
 //!
 //! Per pane and frame:
 //!
-//! 1. **Scene:** the shapes from [`crate::block::block_shapes`],
-//!    tessellated by egui's tessellator (so lines look as before), drawn onto
-//!    black at full resolution.
+//! 1. **Scene:** the triangles from [`crate::draw::Canvas`], drawn onto black
+//!    at full resolution. The washes come first and fill a depth buffer. Then
+//!    the lines are drawn twice: faintly where a wash is in front of them, and
+//!    brightly where none is.
 //! 2. **Bright pass:** what is brighter than [`BLOOM_THRESHOLD`], at half
 //!    resolution.
 //! 3. **Tight layer:** a Gaussian blur at half resolution.
@@ -18,14 +19,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use eframe::egui::epaint::{Mesh, TessellationOptions, Tessellator};
-use eframe::egui::{self, Rect, Shape};
+use eframe::egui::{self, Color32, Rect, Shape};
 use eframe::egui_wgpu::wgpu::util::DeviceExt;
 use eframe::egui_wgpu::{self, wgpu};
 
 /// Bloom keeps what is brighter than this (27% luma).
 pub const BLOOM_THRESHOLD: f32 = 0.27;
-/// Strength of each of the two blur layers.
+/// Strength of each of the two blur layers at a glow of 1.
 pub const BLOOM_STRENGTH: f32 = 1.0 / 3.0;
 /// Blur steps, in texels of each layer. The shader's kernel is 3 steps wide
 /// (sigma), so the tight layer spreads about 3 px and the wide one about 12 px
@@ -35,44 +35,39 @@ const WIDE_STEP: f32 = 1.0;
 
 /// Offscreen color format: float, so bloom sums do not band or clip early.
 const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-/// Bytes per vertex: position (2 × f32) and color (4 × u8).
-const VERTEX_SIZE: usize = 12;
+const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// Bytes per vertex: position (3 × f32) and two colors (4 × u8 each).
+const VERTEX_SIZE: usize = 20;
 
 /// A pane's stage geometry, ready for the GPU: triangles whose positions are
-/// already in the pane's clip space (-1..1, y up).
+/// already in the pane's clip space (-1..1, y up; depth 1 near, 0 far).
 #[derive(Debug, Clone, Default)]
 pub struct StageMesh {
     vertices: Vec<u8>,
-    indices: Vec<u32>,
+    washes: Vec<u32>,
+    lines: Vec<u32>,
 }
 
 impl StageMesh {
-    /// Tessellates screen-space `shapes` drawn in `rect` (in points).
-    pub fn tessellate(shapes: Vec<Shape>, rect: Rect, pixels_per_point: f32) -> Self {
-        // The stage has no text, so the font texture size does not matter.
-        let mut tess = Tessellator::new(
-            pixels_per_point,
-            TessellationOptions::default(),
-            [1, 1],
-            Vec::new(),
-        );
-        tess.set_clip_rect(rect.expand(2.0));
-        let mut mesh = Mesh::default();
-        for shape in shapes {
-            tess.tessellate_shape(shape, &mut mesh);
+    /// Adds a vertex, colored `seen` in view and `hidden` behind a wash.
+    pub fn vertex(&mut self, at: [f32; 3], seen: Color32, hidden: Color32) -> u32 {
+        let index = (self.vertices.len() / VERTEX_SIZE) as u32;
+        for v in at {
+            self.vertices.extend_from_slice(&v.to_ne_bytes());
         }
-        let mut vertices = Vec::with_capacity(mesh.vertices.len() * VERTEX_SIZE);
-        for v in &mesh.vertices {
-            let x = (v.pos.x - rect.left()) / rect.width() * 2.0 - 1.0;
-            let y = 1.0 - (v.pos.y - rect.top()) / rect.height() * 2.0;
-            vertices.extend_from_slice(&x.to_ne_bytes());
-            vertices.extend_from_slice(&y.to_ne_bytes());
-            vertices.extend_from_slice(&v.color.to_array());
-        }
-        StageMesh {
-            vertices,
-            indices: mesh.indices,
-        }
+        self.vertices.extend_from_slice(&seen.to_array());
+        self.vertices.extend_from_slice(&hidden.to_array());
+        index
+    }
+
+    /// Of washes only the nearest shows.
+    pub fn wash_triangle(&mut self, t: [u32; 3]) {
+        self.washes.extend(t);
+    }
+
+    /// Lines go over the washes, in the order they are added.
+    pub fn line_triangle(&mut self, t: [u32; 3]) {
+        self.lines.extend(t);
     }
 }
 
@@ -84,7 +79,8 @@ pub struct StageCallback {
     pub mesh: Arc<StageMesh>,
     /// Size of the pane in physical pixels.
     pub size_px: [u32; 2],
-    pub bloom: bool,
+    /// Strength of the bloom, in units of [`BLOOM_STRENGTH`].
+    pub glow: f32,
 }
 
 impl StageCallback {
@@ -93,14 +89,14 @@ impl StageCallback {
         mesh: Arc<StageMesh>,
         rect: Rect,
         pixels_per_point: f32,
-        bloom: bool,
+        glow: f32,
     ) -> Self {
         let px = |v: f32| ((v * pixels_per_point).round() as u32).max(1);
         StageCallback {
             key,
             mesh,
             size_px: [px(rect.width()), px(rect.height())],
-            bloom,
+            glow,
         }
     }
 
@@ -142,7 +138,9 @@ impl egui_wgpu::CallbackTrait for StageCallback {
 pub struct StageRenderer {
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    scene: wgpu::RenderPipeline,
+    wash: wgpu::RenderPipeline,
+    hidden: wgpu::RenderPipeline,
+    seen: wgpu::RenderPipeline,
     bright: wgpu::RenderPipeline,
     blur: wgpu::RenderPipeline,
     copy: wgpu::RenderPipeline,
@@ -154,6 +152,7 @@ pub struct StageRenderer {
 struct Targets {
     size: [u32; 2],
     scene: wgpu::TextureView,
+    depth: wgpu::TextureView,
     half: [wgpu::TextureView; 2],
     quarter: [wgpu::TextureView; 2],
     /// Bright, tight h, tight v, down, wide h, wide v: (group, output).
@@ -162,10 +161,11 @@ struct Targets {
     composite_params: wgpu::Buffer,
     vertices: Option<wgpu::Buffer>,
     indices: Option<wgpu::Buffer>,
-    index_count: u32,
+    /// Indices of washes, then of lines.
+    counts: [u32; 2],
     /// The mesh now in the buffers.
     uploaded: Option<Arc<StageMesh>>,
-    /// The bloom setting the textures were last rendered with.
+    /// Whether there was bloom when the textures were last rendered with.
     rendered_bloom: Option<bool>,
 }
 
@@ -246,7 +246,7 @@ impl StageRenderer {
         let vertex_layout = wgpu::VertexBufferLayout {
             array_stride: VERTEX_SIZE as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Unorm8x4],
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4, 2 => Unorm8x4],
         };
         // Premultiplied alpha, as egui blends.
         let premultiplied = wgpu::BlendState {
@@ -263,7 +263,8 @@ impl StageRenderer {
                         buffers: &[Option<wgpu::VertexBufferLayout>],
                         fs: &str,
                         format: wgpu::TextureFormat,
-                        blend: Option<wgpu::BlendState>| {
+                        blend: Option<wgpu::BlendState>,
+                        depth: Option<(wgpu::CompareFunction, bool)>| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(layout),
@@ -274,7 +275,13 @@ impl StageRenderer {
                     compilation_options: Default::default(),
                 },
                 primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
+                depth_stencil: depth.map(|(compare, write)| wgpu::DepthStencilState {
+                    format: DEPTH,
+                    depth_write_enabled: Some(write),
+                    depth_compare: Some(compare),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
                 multisample: wgpu::MultisampleState::default(),
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
@@ -290,16 +297,25 @@ impl StageRenderer {
                 cache: None,
             })
         };
-        let scene = pipeline(
-            "block_scene",
-            &scene_layout,
-            "vs_scene",
-            &[Some(vertex_layout)],
-            "fs_scene",
-            HDR,
-            Some(premultiplied),
-        );
-        let post = |label, fs| pipeline(label, &post_layout, "vs_full", &[], fs, HDR, None);
+        let scene = |label, vs, blend, compare, write| {
+            pipeline(
+                label,
+                &scene_layout,
+                vs,
+                &[Some(vertex_layout.clone())],
+                "fs_scene",
+                HDR,
+                blend,
+                Some((compare, write)),
+            )
+        };
+        // Depth is 1 near and 0 far, so nearer is greater.
+        use wgpu::CompareFunction::{Greater, GreaterEqual, Less};
+        let lines = Some(premultiplied);
+        let wash = scene("block_wash", "vs_seen", None, Greater, true);
+        let hidden = scene("block_hidden", "vs_hidden", lines, Less, false);
+        let seen = scene("block_seen", "vs_seen", lines, GreaterEqual, false);
+        let post = |label, fs| pipeline(label, &post_layout, "vs_full", &[], fs, HDR, None, None);
         let bright = post("block_bright", "fs_bright");
         let blur = post("block_blur", "fs_blur");
         let copy = post("block_copy", "fs_copy");
@@ -315,12 +331,15 @@ impl StageRenderer {
             },
             format,
             None,
+            None,
         );
 
         StageRenderer {
             layout,
             sampler,
-            scene,
+            wash,
+            hidden,
+            seen,
             bright,
             blur,
             copy,
@@ -345,7 +364,8 @@ impl StageRenderer {
         }
         let t = self.targets.get_mut(&call.key).expect("inserted above");
 
-        let strength = if call.bloom { BLOOM_STRENGTH } else { 0.0 };
+        let strength = call.glow * BLOOM_STRENGTH;
+        let bloom = call.glow > 0.0;
         queue.write_buffer(&t.composite_params, 0, &params([0.0, 0.0, strength, 0.0]));
         // The app reuses its mesh while nothing moves, so most frames (hover,
         // panel clicks) upload nothing.
@@ -355,10 +375,10 @@ impl StageRenderer {
             .is_some_and(|m| Arc::ptr_eq(m, &call.mesh));
         // Same mesh, same bloom: the offscreen textures already hold this
         // frame, so only the composite runs.
-        if same_mesh && t.rendered_bloom == Some(call.bloom) {
+        if same_mesh && t.rendered_bloom == Some(bloom) {
             return;
         }
-        t.rendered_bloom = Some(call.bloom);
+        t.rendered_bloom = Some(bloom);
         if !same_mesh {
             t.uploaded = Some(Arc::clone(&call.mesh));
             upload(
@@ -370,8 +390,9 @@ impl StageRenderer {
             );
             let indices: Vec<u8> = call
                 .mesh
-                .indices
+                .washes
                 .iter()
+                .chain(&call.mesh.lines)
                 .flat_map(|i| i.to_ne_bytes())
                 .collect();
             upload(
@@ -381,25 +402,28 @@ impl StageRenderer {
                 &indices,
                 wgpu::BufferUsages::INDEX,
             );
-            t.index_count = call.mesh.indices.len() as u32;
+            t.counts = [&call.mesh.washes, &call.mesh.lines].map(|i| i.len() as u32);
         }
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("block_stage"),
         });
         {
-            let mut pass = begin(&mut encoder, &t.scene, "block_scene");
-            if t.index_count > 0
-                && let (Some(v), Some(i)) = (&t.vertices, &t.indices)
-            {
-                pass.set_pipeline(&self.scene);
+            let mut pass = begin(&mut encoder, &t.scene, Some(&t.depth), "block_scene");
+            let [washes, lines] = t.counts;
+            if let (Some(v), Some(i)) = (&t.vertices, &t.indices) {
                 pass.set_vertex_buffer(0, v.slice(..));
                 pass.set_index_buffer(i.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..t.index_count, 0, 0..1);
+                pass.set_pipeline(&self.wash);
+                pass.draw_indexed(0..washes, 0, 0..1);
+                for pipeline in [&self.hidden, &self.seen] {
+                    pass.set_pipeline(pipeline);
+                    pass.draw_indexed(washes..washes + lines, 0, 0..1);
+                }
             }
         }
         // With bloom off the composite ignores the layers, so skip them.
-        let passes = if call.bloom { &t.passes[..] } else { &[] };
+        let passes = if bloom { &t.passes[..] } else { &[] };
         for (group, post) in passes {
             let (pipeline, out) = match post {
                 Post::Bright => (&self.bright, &t.half[0]),
@@ -409,7 +433,7 @@ impl StageRenderer {
                 Post::WideH => (&self.blur, &t.quarter[1]),
                 Post::WideV => (&self.blur, &t.quarter[0]),
             };
-            let mut pass = begin(&mut encoder, out, "block_post");
+            let mut pass = begin(&mut encoder, out, None, "block_post");
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, group, &[]);
             pass.draw(0..3, 0..1);
@@ -427,7 +451,7 @@ impl StageRenderer {
     }
 
     fn make_targets(&self, device: &wgpu::Device, size: [u32; 2]) -> Targets {
-        let tex = |w: u32, h: u32, label| {
+        let tex = |w: u32, h: u32, format, label| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
                     label: Some(label),
@@ -439,7 +463,7 @@ impl StageRenderer {
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
-                    format: HDR,
+                    format,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                         | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
@@ -449,9 +473,16 @@ impl StageRenderer {
         let [w, h] = size;
         let (hw, hh) = (w.div_ceil(2), h.div_ceil(2));
         let (qw, qh) = (hw.div_ceil(2), hh.div_ceil(2));
-        let scene = tex(w, h, "block_scene");
-        let half = [tex(hw, hh, "block_half"), tex(hw, hh, "block_half")];
-        let quarter = [tex(qw, qh, "block_quarter"), tex(qw, qh, "block_quarter")];
+        let scene = tex(w, h, HDR, "block_scene");
+        let depth = tex(w, h, DEPTH, "block_depth");
+        let half = [
+            tex(hw, hh, HDR, "block_half"),
+            tex(hw, hh, HDR, "block_half"),
+        ];
+        let quarter = [
+            tex(qw, qh, HDR, "block_quarter"),
+            tex(qw, qh, HDR, "block_quarter"),
+        ];
 
         let group = |src: &wgpu::TextureView,
                      t1: &wgpu::TextureView,
@@ -525,6 +556,7 @@ impl StageRenderer {
         Targets {
             size,
             scene,
+            depth,
             half,
             quarter,
             passes,
@@ -532,7 +564,7 @@ impl StageRenderer {
             composite_params,
             vertices: None,
             indices: None,
-            index_count: 0,
+            counts: [0; 2],
             uploaded: None,
             rendered_bloom: None,
         }
@@ -566,10 +598,11 @@ fn upload(
     queue.write_buffer(buffer.as_ref().expect("made above"), 0, data);
 }
 
-/// A render pass that clears `view` to black.
+/// A render pass that clears `view` to black, and `depth` to far away.
 fn begin<'a>(
     encoder: &'a mut wgpu::CommandEncoder,
     view: &'a wgpu::TextureView,
+    depth: Option<&'a wgpu::TextureView>,
     label: &str,
 ) -> wgpu::RenderPass<'a> {
     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -583,7 +616,14 @@ fn begin<'a>(
             },
             depth_slice: None,
         })],
-        depth_stencil_attachment: None,
+        depth_stencil_attachment: depth.map(|view| wgpu::RenderPassDepthStencilAttachment {
+            view,
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Clear(0.0),
+                store: wgpu::StoreOp::Discard,
+            }),
+            stencil_ops: None,
+        }),
         occlusion_query_set: None,
         timestamp_writes: None,
         multiview_mask: None,
