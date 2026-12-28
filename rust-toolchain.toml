@@ -1,0 +1,5 @@
+# Pins the toolchain so your machine, mine and CI all build with the same
+# stable Rust and have the formatter (rustfmt) and linter (clippy) installed.
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]
