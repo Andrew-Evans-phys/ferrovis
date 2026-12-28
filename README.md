@@ -1,4 +1,4 @@
-# Function viewer
+# Ferrovis
 
 Type any function f(x, y, z, t) and see it on a box, cylinder or sphere that
 you can stretch, move and turn. Built from the block starter, which is the slicing

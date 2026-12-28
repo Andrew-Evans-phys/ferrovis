@@ -33,12 +33,12 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
-            .with_title("Function viewer")
+            .with_title("Ferrovis")
             .with_inner_size([1100.0, 720.0]),
         ..Default::default()
     };
     eframe::run_native(
-        "function-viewer",
+        "ferrovis",
         options,
         Box::new(move |cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
