@@ -74,6 +74,19 @@ impl Preset {
         }
     }
 
+    /// The one with that name; "flat" and "upright" will do for the slices.
+    pub fn named(name: &str) -> Result<Preset, String> {
+        let same = |p: &Preset| {
+            let full = p.name().to_lowercase();
+            let name = name.trim().to_lowercase();
+            name == full || full.strip_suffix(" slice") == Some(&name)
+        };
+        (Preset::ALL.into_iter()).find(same).ok_or_else(|| {
+            let all = Preset::ALL.map(Preset::name).join(", ");
+            format!("there is no shape called {name}, only: {all}")
+        })
+    }
+
     pub fn slice_box(self) -> SliceBox {
         let (solid, half) = match self {
             Preset::Block => (Solid::Box, [6.0, 4.5, 3.5]),

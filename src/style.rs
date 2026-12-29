@@ -111,8 +111,6 @@ pub enum Ink {
 }
 
 impl Ink {
-    pub const ALL: [Ink; 4] = [Ink::Palette, Ink::Pale, Ink::White, Ink::Black];
-
     pub fn on(self, c: Rgb) -> Rgb {
         match self {
             Ink::Palette => c,

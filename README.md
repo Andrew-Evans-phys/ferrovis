@@ -2,8 +2,8 @@
 
 Type any function f(x, y, z, t) and see it on boxes, cylinders and spheres
 that you can stretch, move, turn and combine. Built from the block starter, which is the slicing
-block from ferrodesic's Curvature and River tabs. One dependency (eframe,
-which brings egui and wgpu).
+block from ferrodesic's Curvature and River tabs. Two dependencies: eframe,
+which brings egui and wgpu, and rhai, which runs scripts.
 
 ![A sphere cut out of a block, in the River look](looks.png)
 
@@ -29,6 +29,63 @@ The bar at the top has the function, and an Examples menu with functions and
 vector fields. If something changes with time, it has the clock too. The panel on
 the right has everything else, with the finer settings under "More". Hold the
 pointer over a control to see what it does.
+
+## Saving, and undo
+
+The Scene menu saves the whole scene under a name, and lists the saved ones to
+open. They are text files in the `Ferrovis` folder in your home folder, with one
+setting per line. You can edit them: a mistake is reported with its line.
+
+Undo is Cmd+Z and redo Shift+Cmd+Z (Ctrl on other systems). A drag, or typing a
+formula, is one step. Opening a scene or starting a new one can be undone too.
+Undo leaves the camera, the clock and the selection alone. While you type in a
+field, it undoes the typing instead.
+
+## The terminal
+
+Open it with the Terminal button or Cmd+J. It takes short commands:
+
+```
+add sphere at 3 0 2 radius 2 op subtract
+look glow 2
+s2 move_to 0 0 0 1.5
+f = x^2 - y
+undo
+```
+
+It also takes scripts in [Rhai](https://rhai.rs), a small language for programs
+like this one, and remembers your variables: `let b = add("Sphere"); b.x = 3;`.
+
+- Tab completes, and the up arrow brings back earlier lines.
+- `help` lists everything; `help look`, `help shape` and `help animate` say more.
+- `look` or `s2` alone shows those settings as they are.
+- What you change in the panel appears as the command for it, to copy.
+
+## Scripts
+
+The Script button opens the editor. Cmd+Enter runs the script, and a mistake is
+marked on its line. The Examples menu has five scripts to start from. Your own are
+kept in `Ferrovis/Scripts`, and the functions in them can be used in the terminal
+and in other scripts.
+
+```rust
+let ball = add("Sphere");
+ball.op = "Subtract";
+ball.move_to(3, 0, 2, 1.5);              // smoothly, in 1.5 seconds
+look.glide(#{ glow: 2, opacity: 1 }, 1); // several numbers at once
+wait(0.5);
+
+fn frame(t) {                            // on every frame, until you stop it
+    this.ball.x = 3 * cos(t);            // variables from above are in `this`
+}
+```
+
+- A script runs beside the picture, so you can go on working, and stop it at any
+  time. Undo takes back the whole run.
+- Changes appear when the script waits or ends. If it fails, those that had not
+  appeared yet are dropped.
+- Formulas stay in quotes: `scene.f = "sin(x)"`.
+- Scripts cannot reach files or the network.
 
 ## Combining shapes
 
@@ -141,6 +198,13 @@ shapes -> surfaces, cut or blended -> washes + contours -> triangles -> GPU + bl
 | File | Job | Compared with ferrodesic |
 | --- | --- | --- |
 | `expr.rs` | typed text to a function | new |
+| `document.rs` | everything in a scene; undo and redo | new |
+| `command.rs` | every setting and action by name, with limits and help | new |
+| `files.rs` | saving and opening scenes | new |
+| `script.rs` | runs scripts, and all that they can call | new |
+| `change.rs` | joins your changes and a script's; tells a change as commands | new |
+| `terminal.rs` | the terminal: short commands, completion, help | new |
+| `editor.rs`, `examples/` | the script editor and its examples | new |
 | `field.rs` | the examples, the value range | new |
 | `vectors.rs` | vector fields: arrows, streamlines, divergence, curl | new |
 | `fade.rs` | lets arrows and streamlines come and go gradually (`TIME`) | new |
@@ -163,6 +227,16 @@ shapes -> surfaces, cut or blended -> washes + contours -> triangles -> GPU + bl
 The biggest change: in ferrodesic a wash is an enum with one case per physics
 field (`Wash::Beta`, `Wash::Kretschmann`). Here it is any
 `Fn([f64; 3]) -> f64`, so a new function needs no change to the renderer.
+
+## Adding a setting
+
+1. Add the field to `Document`, or to `Style`, `Vectors` or `Part`.
+2. Add a line to `SETTINGS` or `SHAPE` in `command.rs`: name, label, help, limits.
+3. Show it in the panel: `control(ui, SETTINGS, "look.shine", d)` in `panel.rs`.
+
+It is then saved, and undone, by itself. If step 2 is forgotten, the tests say so:
+`everything_is_saved` lists every field there is. The terminal and scripts have it
+at once too, with its help and completion.
 
 ## Things to change first
 

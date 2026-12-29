@@ -12,6 +12,8 @@
 //! A flat slice has a surface but no inside, so it is kept apart: it can be
 //! added, and cut by the solid shapes, but never blends or cuts anything.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use crate::dual::{self, Fold};
 use crate::mesh::{Mesh, Point, cut_line};
 use crate::parallel;
@@ -24,14 +26,13 @@ pub enum Op {
     Subtract,
 }
 
-impl Op {
-    pub const ALL: [Op; 3] = [Op::Union, Op::Intersect, Op::Subtract];
-}
-
 /// A shape, and how it joins everything before it in the list. The first
 /// shape's `op` and `smooth` are not used.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Part {
+    /// Tells it from the others, also when they change places. New for every
+    /// shape that is made.
+    pub id: u32,
     pub shape: SliceBox,
     pub op: Op,
     /// How wide the smooth join is; 0 is sharp.
@@ -39,8 +40,14 @@ pub struct Part {
 }
 
 impl Part {
+    pub fn new_id() -> u32 {
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
     pub fn new(shape: SliceBox) -> Part {
         Part {
+            id: Part::new_id(),
             shape,
             op: Op::Union,
             smooth: 0.0,
@@ -359,7 +366,12 @@ mod tests {
     fn part(preset: Preset, center: Point, op: Op, smooth: f64) -> Part {
         let mut shape = preset.slice_box();
         shape.center = center;
-        Part { shape, op, smooth }
+        Part {
+            id: 0,
+            shape,
+            op,
+            smooth,
+        }
     }
 
     /// A sphere of radius 5 and a second one 5 to the right.
@@ -402,7 +414,7 @@ mod tests {
 
     #[test]
     fn everything_drawn_lies_on_the_combined_surface() {
-        for op in Op::ALL {
+        for op in [Op::Union, Op::Intersect, Op::Subtract] {
             for smooth in [0.0, 1.5] {
                 let mut parts = spheres(op, smooth);
                 parts.push(part(Preset::Block, [2.0, 3.0, 1.0], Op::Subtract, 0.0));
