@@ -43,7 +43,8 @@ field, it undoes the typing instead.
 
 ## The terminal
 
-Open it with the Terminal button or Cmd+J. It takes short commands:
+The Scripting button or Cmd+J opens it, with the script editor to its left. Drag
+the border between them to give one more room. It takes short commands:
 
 ```
 add sphere at 3 0 2 radius 2 op subtract
@@ -63,8 +64,8 @@ like this one, and remembers your variables: `let b = add("Sphere"); b.x = 3;`.
 
 ## Scripts
 
-The Script button opens the editor. Cmd+Enter runs the script, and a mistake is
-marked on its line. The Examples menu has six scripts to start from. Your own are
+The editor is beside the terminal. Cmd+Enter runs the script, a mistake is marked
+on its line, and what the script prints appears in the terminal. The Examples menu has six scripts to start from. Your own are
 kept in `Ferrovis/Scripts`, and the functions in them can be used in the terminal
 and in other scripts.
 
@@ -76,7 +77,7 @@ look.glide(#{ glow: 2, opacity: 1 }, 1); // several numbers at once
 wait(0.5);
 
 fn frame(t) {                            // on every frame, until you stop it
-    this.ball.x = 3 * cos(t);            // variables from above are in `this`
+    ball.x = 3 * cos(t);                 // it can use the variables above
 }
 ```
 
@@ -86,6 +87,8 @@ fn frame(t) {                            // on every frame, until you stop it
   appeared yet are dropped.
 - A position can be a list: `ball.move_to([3, 0, 2], 1.5)`, `ball.at(p)`, or
   `ball.position = other.position`.
+- Only `frame` sees the variables of the script. Pass other functions what they
+  need: `fn grow(shape, by) { shape.radius += by; }`.
 - Formulas stay in quotes: `scene.f = "sin(x)"`.
 - Scripts cannot reach files or the network.
 
@@ -114,6 +117,8 @@ cut anything themselves.
 Tick both to see them together, such as `f` with its gradient. An example takes the
 place of what is shown, and never switches on both by itself.
 In scripts the switches are `scene.function` and `vectors.on`.
+
+The Panel button or Cmd+B hides the panel, to give the picture all the room.
 
 For a clean picture, untick **Handles** next to them. That hides the points for
 dragging and the thin guide lines; in scripts it is `scene.handles = false`. The

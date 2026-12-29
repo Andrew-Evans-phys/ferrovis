@@ -47,8 +47,6 @@ pub struct Editor {
     /// What runs, or ran last, and what was wrong with it.
     ran: String,
     trouble: Option<Trouble>,
-    /// The last thing it printed.
-    said: String,
     /// What waits for an answer, because it would lose changes.
     pub asking: Option<Next>,
     pub focused: bool,
@@ -63,7 +61,6 @@ impl Editor {
             saved: String::new(),
             ran: String::new(),
             trouble: None,
-            said: String::new(),
             asking: None,
             focused: false,
         }
@@ -79,27 +76,16 @@ impl Editor {
         self.saved = text.clone();
         self.text = text;
         self.trouble = None;
-        self.said.clear();
     }
 
     pub fn run(&mut self, text: String, library: Vec<String>) {
         self.trouble = None;
-        self.said.clear();
         self.ran = text.clone();
         self.runner.run(text, library);
     }
 
     pub fn hear(&mut self, event: &Event) {
         match event {
-            Event::Print(text) | Event::Answer(text) => {
-                self.said = text
-                    .lines()
-                    .last()
-                    .unwrap_or("")
-                    .chars()
-                    .take(200)
-                    .collect();
-            }
             // Not if the line is not here any more.
             Event::Trouble(t) if self.ran == self.text => self.trouble = Some(t.clone()),
             _ => {}
@@ -150,15 +136,6 @@ impl Editor {
             let name = self.name.as_deref().unwrap_or("Not saved yet");
             let mark = if self.modified() { " •" } else { "" };
             ui.weak(format!("{name}{mark}"));
-            // Without a line there is no better place for it.
-            match &self.trouble {
-                Some(t) if t.line.is_none() => {
-                    ui.colored_label(solid(palette::VERMILLION), &t.text);
-                }
-                _ => {
-                    ui.add(egui::Label::new(&self.said).truncate());
-                }
-            }
         });
         ui.add_space(2.0);
         egui::ScrollArea::both()

@@ -45,7 +45,7 @@ use editor::{Editor, Next, Wish};
 use expr::Expr;
 use field::{EXAMPLES, Scale};
 use scene::Field;
-use script::{Runner, Shared};
+use script::{Event, Runner, Shared, Trouble};
 use slicebox::{Handle, REACH};
 use stage::{StageCallback, StageRenderer};
 use terminal::{Ask, Terminal, Tone};
@@ -56,6 +56,7 @@ const REDO: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z);
 pub const RUN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Enter);
 const TERMINAL: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::J);
+const PANEL: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::B);
 const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
 
 fn main() -> eframe::Result {
@@ -90,13 +91,6 @@ fn main() -> eframe::Result {
     )
 }
 
-/// What is shown under the picture.
-#[derive(Clone, Copy, PartialEq)]
-enum Tool {
-    Terminal,
-    Script,
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum File {
     Scene,
@@ -110,7 +104,10 @@ struct App {
     base: Document,
     terminal: Terminal,
     editor: Editor,
-    tool: Option<Tool>,
+    /// Whether the editor and the terminal are shown, under the picture.
+    tools: bool,
+    /// Whether the panel on the right is shown.
+    panel: bool,
     /// Close without asking.
     quit: bool,
     /// Whether a script was running in the last frame.
@@ -187,7 +184,8 @@ impl Default for App {
             shared: Shared::new(doc.clone()),
             base: doc.clone(),
             editor: Editor::new(Runner::new(Shared::new(doc.clone()), false)),
-            tool: None,
+            tools: false,
+            panel: true,
             quit: false,
             was_running: false,
             doc,
@@ -199,6 +197,20 @@ impl Default for App {
         app.terminal = Terminal::new(Runner::new(app.shared.clone(), true));
         app.editor = Editor::new(Runner::new(app.shared.clone(), false));
         app
+    }
+}
+
+/// What the terminal says about the editor's script has the line in it.
+fn in_line(event: Event) -> Event {
+    match event {
+        Event::Trouble(Trouble {
+            text,
+            line: Some(n),
+        }) => Event::Trouble(Trouble {
+            text: format!("Line {n}: {text}"),
+            line: Some(n),
+        }),
+        other => other,
     }
 }
 
@@ -270,35 +282,34 @@ impl App {
         self.hear_scripts(ui);
         self.shortcuts(ui);
         egui::Panel::top("controls").show(ui, |ui| self.controls(ui));
-        egui::Panel::right("shapes")
-            .resizable(false)
-            .exact_size(276.0)
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.add_space(6.0);
-                    panel::shown(ui, &mut self.doc);
-                    ui.separator();
-                    panel::shapes(ui, &mut self.doc);
-                    if self.doc.vectors.on {
+        if self.panel {
+            egui::Panel::right("shapes")
+                .resizable(false)
+                .exact_size(276.0)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.add_space(6.0);
+                        panel::shown(ui, &mut self.doc);
                         ui.separator();
-                        panel::vectors(ui, &mut self.doc, self.strength.max);
-                    }
-                    ui.separator();
-                    panel::appearance(ui, &mut self.doc);
-                    ui.add_space(8.0);
+                        panel::shapes(ui, &mut self.doc);
+                        if self.doc.vectors.on {
+                            ui.separator();
+                            panel::vectors(ui, &mut self.doc, self.strength.max);
+                        }
+                        ui.separator();
+                        panel::appearance(ui, &mut self.doc);
+                        ui.add_space(8.0);
+                    });
                 });
-            });
-        if let Some(tool) = self.tool {
+        }
+        if self.tools {
             egui::Panel::bottom("tools")
                 .resizable(true)
                 .default_size(230.0)
                 .size_range(90.0..=600.0)
-                .show(ui, |ui| match tool {
-                    Tool::Terminal => self.terminal(ui),
-                    Tool::Script => self.script(ui),
-                });
+                .show(ui, |ui| self.tools(ui));
         }
-        self.editor.focused &= self.tool == Some(Tool::Script);
+        self.editor.focused &= self.tools;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
             .show(ui, |ui| self.stage(ui));
@@ -362,8 +373,8 @@ impl App {
             self.terminal.hear(&event);
         }
         for event in self.editor.runner.events() {
-            self.terminal.hear(&event);
             self.editor.hear(&event);
+            self.terminal.hear(&in_line(event));
         }
         self.sync();
         let running = self.running();
@@ -428,7 +439,7 @@ impl App {
                 Ok(String::new())
             }
             Ask::Edit(name) => {
-                self.tool = Some(Tool::Script);
+                self.tools = true;
                 if !name.is_empty() {
                     self.ask_or_do(Next::Open(name));
                 }
@@ -471,6 +482,19 @@ impl App {
         folder
             .map(files::scripts)
             .ok_or_else(|| "There is no home folder".into())
+    }
+
+    /// The editor and the terminal side by side, with a border to drag.
+    fn tools(&mut self, ui: &mut egui::Ui) {
+        let width = ui.available_width();
+        egui::Panel::right("terminal")
+            .resizable(true)
+            .default_size(0.42 * width)
+            .size_range(150.0..=(width - 200.0).max(150.0))
+            .show(ui, |ui| self.terminal(ui));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| self.script(ui));
     }
 
     fn script(&mut self, ui: &mut egui::Ui) {
@@ -581,10 +605,13 @@ impl App {
 
     /// Undo, redo and save. While you type, undo is the text field's own.
     fn shortcuts(&mut self, ui: &egui::Ui) {
-        if ui.input_mut(|i| i.consume_shortcut(&TERMINAL)) {
-            self.toggle(Tool::Terminal);
+        if ui.input_mut(|i| i.consume_shortcut(&PANEL)) {
+            self.panel = !self.panel;
         }
-        if self.tool == Some(Tool::Script) && ui.input_mut(|i| i.consume_shortcut(&RUN)) {
+        if ui.input_mut(|i| i.consume_shortcut(&TERMINAL)) {
+            self.toggle_tools();
+        }
+        if self.tools && ui.input_mut(|i| i.consume_shortcut(&RUN)) {
             self.run_script(self.editor.text.clone());
         }
         if ui.input_mut(|i| i.consume_shortcut(&SAVE)) {
@@ -605,9 +632,9 @@ impl App {
         }
     }
 
-    fn toggle(&mut self, tool: Tool) {
-        self.tool = (self.tool != Some(tool)).then_some(tool);
-        self.terminal.focus = self.tool == Some(Tool::Terminal);
+    fn toggle_tools(&mut self) {
+        self.tools = !self.tools;
+        self.terminal.focus = self.tools;
     }
 
     /// Undo also stops a script, and takes back all that it did.
@@ -895,7 +922,7 @@ impl App {
                     ui.weak("Scripts");
                     for (i, (name, _)) in editor::EXAMPLES.iter().enumerate() {
                         if ui.selectable_label(false, *name).clicked() {
-                            self.tool = Some(Tool::Script);
+                            self.tools = true;
                             self.ask_or_do(Next::Example(i));
                             ui.close();
                         }
@@ -915,18 +942,18 @@ impl App {
             self.scene_menu(ui);
             self.examples(ui);
             let keys = ui.ctx().format_shortcut(&TERMINAL);
-            for (tool, name, help) in [
-                (
-                    Tool::Terminal,
-                    "Terminal",
-                    format!("Type commands ({keys})"),
-                ),
-                (Tool::Script, "Script", "Write and run scripts".into()),
-            ] {
-                let button = ui.selectable_label(self.tool == Some(tool), name);
-                if button.on_hover_text(help).clicked() {
-                    self.toggle(tool);
-                }
+            let help = format!("Write scripts and type commands ({keys})");
+            let button = ui.selectable_label(self.tools, "Scripting");
+            if button.on_hover_text(help).clicked() {
+                self.toggle_tools();
+            }
+            let keys = ui.ctx().format_shortcut(&PANEL);
+            let button = ui.selectable_label(self.panel, "Panel");
+            if button
+                .on_hover_text(format!("Shapes and appearance ({keys})"))
+                .clicked()
+            {
+                self.panel = !self.panel;
             }
             ui.label("f =");
             let timed = self.content.uses_time(&self.doc.vectors);
@@ -1331,7 +1358,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = App {
             folder: None,
-            tool: Some(Tool::Terminal),
+            tools: true,
             ..Default::default()
         };
         frames(&mut app, &ctx);
@@ -1420,7 +1447,12 @@ mod tests {
         let write = |app: &mut App, text: &str| press(app, vec![egui::Event::Text(text.into())]);
         press(&mut app, vec![]);
         key(&mut app, Key::J, Modifiers::COMMAND);
-        assert!(app.tool == Some(Tool::Terminal));
+        assert!(app.tools);
+        // Also while typing, the panel can go and come back.
+        key(&mut app, Key::B, Modifiers::COMMAND);
+        assert!(!app.panel);
+        key(&mut app, Key::B, Modifiers::COMMAND);
+        assert!(app.panel);
         // Ready to type at once, and again after each line.
         write(&mut app, "look.gl");
         key(&mut app, Key::Tab, Modifiers::NONE);
@@ -1440,12 +1472,52 @@ mod tests {
         frames(&mut app, &ctx);
         assert_eq!(app.doc.style.glow, 0.55);
         // The script runs with keys too, and doesn't get a line break from it.
-        app.toggle(Tool::Script);
         app.editor.text = "look.glow = 2;".into();
         key(&mut app, Key::Enter, Modifiers::COMMAND);
         frames(&mut app, &ctx);
         assert_eq!(app.doc.style.glow, 2.0);
         assert_eq!(app.editor.text, "look.glow = 2;");
+    }
+
+    /// Clicks into the editor and pastes several lines from elsewhere.
+    #[test]
+    fn a_script_can_be_pasted() {
+        let ctx = egui::Context::default();
+        let mut app = App {
+            folder: None,
+            tools: true,
+            ..Default::default()
+        };
+        let at = egui::pos2(200.0, 800.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let code = "let b = add(\"Sphere\");\nfor i in 0..3 {\n\tb.x = i; // é\n}\n";
+        for event in [
+            egui::Event::PointerMoved(at),
+            egui::Event::PointerMoved(at),
+            button(true),
+            button(false),
+            egui::Event::Paste(code.into()),
+        ] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 900.0),
+                )),
+                events: vec![event],
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.show(ui));
+            output.textures_delta.clear();
+        }
+        assert_eq!(app.editor.text, code);
+        app.obey("run");
+        frames(&mut app, &ctx);
+        assert_eq!(app.doc.parts[1].shape.center[0], 2.0);
     }
 
     #[test]
@@ -1454,14 +1526,14 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = App {
             folder: Some(dir.clone()),
-            tool: Some(Tool::Script),
+            tools: true,
             ..Default::default()
         };
         frames(&mut app, &ctx);
         app.editor.text = "fn half(x) { x / 2.0 }\nlook.glow = half(3);\nlook.glow = 9;".into();
         app.obey("run");
         frames(&mut app, &ctx);
-        assert!(app.terminal.text().contains("look.glow goes from"));
+        assert!((app.terminal.text()).contains("Line 3: look.glow goes from"));
         // What it had not shown yet is dropped: no half changes.
         assert_eq!(app.doc.style.glow, 1.0);
         // A script that is not saved is not lost.
@@ -1498,7 +1570,7 @@ mod tests {
         let mut app = App {
             // Clicks must not touch real files.
             folder: None,
-            tool: vectors.then_some(Tool::Script),
+            tools: vectors,
             ..Default::default()
         };
         app.doc.vectors.on = vectors;
