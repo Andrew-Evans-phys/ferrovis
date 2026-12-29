@@ -5,7 +5,8 @@ edition = "2024"
 publish = false
 
 [dependencies]
-eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "default_fonts", "wayland", "x11"] }
+# Without "clipboard", copy and paste work only inside the app.
+eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "default_fonts", "clipboard", "wayland", "x11"] }
 rhai = "1.27.0"
 
 [lints.rust]

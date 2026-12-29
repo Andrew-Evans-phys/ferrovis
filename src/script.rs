@@ -50,6 +50,10 @@ pub const FUNCTIONS: &[(&str, &str)] = &[
         "animate(2, |k| look.glow = 3 * k)",
         "Calls a function on every frame for 2 seconds, with k going from 0 to 1",
     ),
+    (
+        "frame(t)",
+        "Not to call, but to write: fn frame(t) { s1.x = cos(t); } runs on every frame, with the seconds since the start. It can use and change the variables of the script",
+    ),
     ("time()", "Seconds since the script started"),
     ("random(0, 1)", "A random number between the two"),
     ("print(\"hello\")", "Writes to the terminal"),
@@ -327,8 +331,8 @@ fn run(
         .iter_functions()
         .any(|f| f.name == "frame" && f.params.len() == 1);
     if frame && !remember {
-        // Functions can't see the script's variables, so they get them as
-        // `this`.
+        // It sees the script's variables. They are also in `this`, for scripts
+        // that were written so.
         let mut this: Map = (scope.iter())
             .map(|(name, _, value)| (name.into(), value))
             .collect();
@@ -371,6 +375,10 @@ fn explain(mut e: EvalAltResult, own: &[String]) -> Trouble {
         EvalAltResult::ErrorRuntime(what, _) => what.to_string(),
         EvalAltResult::ErrorTerminated(why, _) if !why.is_unit() => why.to_string(),
         EvalAltResult::ErrorTerminated(..) => "Stopped".into(),
+        EvalAltResult::ErrorVariableNotFound(name, _)
+        | EvalAltResult::ErrorPropertyNotFound(name, _) => {
+            format!("There is nothing called {name} here")
+        }
         _ => {
             let _ = e.take_position();
             e.to_string()
@@ -683,6 +691,8 @@ fn engine(host: &Rc<RefCell<Host>>) -> Engine {
     let mut e = Engine::new();
     // No other files.
     e.set_module_resolver(rhai::module_resolvers::DummyModuleResolver::new());
+    // Otherwise a wrong name gives (), and trouble only later, somewhere else.
+    e.set_fail_on_invalid_map_property(true);
     e.set_max_string_size(10_000_000);
     e.set_max_array_size(1_000_000);
     e.set_max_map_size(1_000_000);
@@ -1062,7 +1072,17 @@ mod tests {
             ("let a = 1;\nlet b = ;", 2, ""),
             ("fn f() {\n  s7.x = 1;\n}\nf();", 2, "no shape 7"),
             ("\nadd(\"cube\");", 2, "no shape called cube"),
-            ("\nnothing + 1", 2, "nothing"),
+            ("\nnothing + 1", 2, "nothing called nothing"),
+            (
+                "let ball = s1;\nfn frame(t) {\n ball1.x = 1;\n}",
+                3,
+                "nothing called ball1",
+            ),
+            (
+                "let ball = s1;\nfn frame(t) {\n this.ball1.x = 1;\n}",
+                3,
+                "nothing called ball1",
+            ),
             (
                 "let a = s1.copy();\na.remove();\na.x = 1;",
                 3,
@@ -1092,7 +1112,15 @@ mod tests {
         assert_eq!(d.parts[0].shape.center, [3.0, 1.0, 2.0]);
         assert_eq!((d.style.glow, d.style.count), (0.0, 9));
         assert_eq!(d.camera.distance, 11.0);
-        // The script's variables are `this` in frame().
+        // frame() uses and changes the script's variables,
+        let text = "let b = add(\"Sphere\"); let n = 0;
+                    fn frame(t) { n += 1; b.x = n; }";
+        let d = run_once(text, Document::default(), 5).unwrap();
+        assert_eq!(d.parts[1].shape.center[0], 5.0);
+        // maps still take new names,
+        let d = once("let m = #{}; m.a = 1; m[\"b\"] = 2; s1.x = m.a + m.b;");
+        assert_eq!(d.parts[0].shape.center[0], 3.0);
+        // and `this` has the variables too.
         let text = "let b = add(\"Sphere\"); let n = 0;
                     fn frame(t) { this.n += 1; this.b.x = this.n; look.glow = t; }";
         let d = run_once(text, Document::default(), 5).unwrap();
