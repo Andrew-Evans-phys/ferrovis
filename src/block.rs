@@ -19,7 +19,7 @@ use crate::parallel;
 use crate::scene::{Part, Skin, skin};
 use crate::stage::StageMesh;
 use crate::style::{PALETTES, Style};
-use crate::vectors::{Content, Drawn, Place, Shown, Source, Vectors, strokes};
+use crate::vectors::{Content, Drawn, PULSE, Place, Shown, Source, Vectors, pulse, strokes};
 
 /// Everything the picture depends on, except for the function itself: `edit`
 /// has to change with it.
@@ -308,12 +308,10 @@ fn draw_strokes(canvas: &mut Canvas, crowd: &Crowd, view: &View, through: f32, f
         let reach = grown * (longest + SOFT);
         let drawn = |i: usize| ((reach - i.abs_diff(s.seed) as f32) / SOFT).clamp(0.0, 1.0);
         // Every line has its own beat, or all would pulse at once.
-        let beat = view.flow + s.id.chance() as f64;
+        let beat = view.flow / PULSE + s.id.chance() as f64;
         let inks: Vec<_> = (0..s.points.len())
             .map(|i| {
-                // Bright when a pulse gets here, then fading.
-                let since = (beat - s.clock[i] as f64).rem_euclid(1.0) as f32;
-                let pulse = 0.12 + 0.88 * (1.0 - since).powi(3);
+                let pulse = pulse(beat - s.clock[i] as f64);
                 ink(
                     s.strength[i],
                     s.alpha[i] * drawn(i) * (1.0 - flowing * (1.0 - pulse)),
