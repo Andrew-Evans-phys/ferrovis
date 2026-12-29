@@ -19,6 +19,7 @@ mod expr;
 mod fade;
 mod field;
 mod files;
+mod fog;
 mod handles;
 mod mesh;
 mod palette;
@@ -757,20 +758,6 @@ impl App {
         self.text_changed();
     }
 
-    fn pick_field(&mut self, text: [&str; 3]) {
-        self.leave_example();
-        self.vector_text = text.map(String::from);
-        // Its curl stays if that is what you are looking at.
-        let v = &mut self.doc.vectors;
-        if !v.on || v.source == Source::Gradient {
-            v.source = Source::Typed;
-        }
-        if !v.on {
-            self.doc.show_only(false, true);
-        }
-        (0..3).for_each(|k| self.vector_changed(k));
-    }
-
     fn tell(&mut self, text: impl Into<String>) {
         self.note = Some((text.into(), 4.0));
     }
@@ -962,6 +949,8 @@ impl App {
 
     fn examples(&mut self, ui: &mut egui::Ui) {
         ui.menu_button("Examples", |ui| {
+            // As wide as the names are, or the last column gets what is left.
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     ui.weak("Functions f");
@@ -973,32 +962,24 @@ impl App {
                     }
                 });
                 ui.separator();
-                ui.vertical(|ui| {
-                    for (about, scenes) in files::EXAMPLES {
-                        ui.weak(about);
-                        for (name, text) in scenes {
-                            if ui.selectable_label(false, *name).clicked() {
-                                self.pick_scene(text);
-                                ui.close();
+                // Waves, vector fields, and the rest.
+                let (waves, others) = files::EXAMPLES.split_at(2);
+                let (fields, others) = others.split_at(3);
+                for column in [waves, fields, others] {
+                    ui.vertical(|ui| {
+                        for (about, scenes) in column {
+                            ui.weak(*about);
+                            for (name, text) in *scenes {
+                                if ui.selectable_label(false, *name).clicked() {
+                                    self.pick_scene(text);
+                                    ui.close();
+                                }
                             }
+                            ui.add_space(6.0);
                         }
-                        ui.add_space(6.0);
-                    }
-                });
-                ui.separator();
-                ui.vertical(|ui| {
-                    ui.weak("Vector fields F");
-                    let v = &self.doc.vectors;
-                    let typed = v.on && v.source.is_typed();
-                    for (name, text) in vectors::EXAMPLES {
-                        let now = typed && self.vector_text == text;
-                        if ui.selectable_label(now, name).clicked() {
-                            self.pick_field(text);
-                            ui.close();
-                        }
-                    }
-                });
-                ui.separator();
+                    });
+                    ui.separator();
+                }
                 ui.vertical(|ui| {
                     ui.weak("Scripts");
                     for (i, (name, _)) in editor::EXAMPLES.iter().enumerate() {
@@ -1202,6 +1183,16 @@ mod tests {
     use crate::scene::Part;
     use crate::slicebox::Preset;
 
+    impl App {
+        fn type_field(&mut self, text: [&str; 3]) {
+            self.vector_text = text.map(String::from);
+            if !self.doc.vectors.on {
+                self.doc.show_only(false, true);
+            }
+            (0..3).for_each(|k| self.vector_changed(k));
+        }
+    }
+
     #[test]
     fn every_example_is_a_function_with_a_range() {
         for (name, text) in EXAMPLES {
@@ -1311,45 +1302,41 @@ mod tests {
     }
 
     #[test]
-    fn curl_of_the_examples() {
+    fn fields_without_a_curl() {
         let mut app = App::default();
-        app.pick_field(["x", "y", "z"]);
+        app.type_field(["x", "y", "z"]);
         assert_eq!(app.zero, None);
         app.doc.vectors.source = Source::Curl;
         app.refresh();
         assert_eq!(app.zero, Some("The curl is 0 everywhere"));
-        // The next example shows its curl too, and mistakes in it count.
-        app.pick_field(["-y", "x", "0"]);
+        // Mistakes in a field count while its curl is shown.
+        app.type_field(["-y", "x", "0"]);
         assert_eq!(app.doc.vectors.source, Source::Curl);
         assert_eq!((app.zero, app.strength.max.round()), (None, 2.0));
         app.vector_text[0] = "sin(".into();
         app.vector_changed(0);
         assert!(app.mistake().is_some());
-        app.pick_field(["-y", "x", "0"]);
+        app.type_field(["-y", "x", "0"]);
         app.doc.vectors.shown = Shown::Divergence;
         app.refresh();
         assert_eq!(app.zero, Some("The divergence is 0 everywhere"));
-        // Not after the gradient, which has nothing to do with it.
-        app.doc.vectors.source = Source::Gradient;
-        app.pick_field(["x", "0", "0"]);
-        assert_eq!(app.doc.vectors.source, Source::Typed);
     }
 
     #[test]
     fn examples_show_what_was_picked() {
         let mut app = App::default();
         let shown = |app: &App| (app.doc.shows_function(), app.doc.vectors.on);
-        let (f, field) = (EXAMPLES[3].1, vectors::EXAMPLES[2].1);
+        let f = EXAMPLES[3].1;
         // One takes the place of the other, however often.
         for _ in 0..3 {
-            app.pick_field(field);
+            let (_, field) = files::EXAMPLES[4].1[0];
+            app.pick_scene(field);
             assert_eq!(shown(&app), (false, true));
             app.pick_function(f);
             assert_eq!(shown(&app), (true, false));
         }
         // Both only if you say so, and then both stay.
         app.doc.show_only(true, true);
-        app.pick_field(field);
         app.pick_function(f);
         assert_eq!(shown(&app), (true, true));
         // The gradient follows f, alone or with it.
@@ -1365,10 +1352,6 @@ mod tests {
         assert_eq!(shown(&app), (true, false));
         app.doc.show_only(false, false);
         assert_eq!(shown(&app), (false, true));
-        // A color for the strength is yours too.
-        app.doc.vectors.shown = Shown::Strength;
-        app.pick_field(field);
-        assert_eq!(app.doc.vectors.shown, Shown::Strength);
         assert!(app.mistake().is_none());
     }
 
@@ -1456,7 +1439,7 @@ mod tests {
         app.pick_function("x y");
         assert_eq!(app.doc.style.points, 5000);
         // Of a running script nothing is left either.
-        app.pick_field(["1", "2", "3"]);
+        app.type_field(["1", "2", "3"]);
         app.go_on(Next::Example(6));
         for _ in 0..200 {
             std::thread::sleep(Duration::from_millis(5));
@@ -1525,7 +1508,7 @@ mod tests {
             ..Default::default()
         };
         app.pick_function("x y");
-        app.pick_field(["1", "2", "2"]);
+        app.type_field(["1", "2", "2"]);
         app.save();
         assert!(app.saving.is_some(), "asks for a name");
         app.save_as(File::Scene, "one");

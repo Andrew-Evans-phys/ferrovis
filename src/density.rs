@@ -1,6 +1,5 @@
 //! f as a density: points throughout the shapes, more of them where f is
-//! stronger, like the measured places of an electron. Or fog: evenly spread,
-//! more opaque where f is stronger.
+//! stronger, like the measured places of an electron. Fog is in [`crate::fog`].
 //!
 //! Space is divided into cells, each with an endless series of places that is
 //! always the same. The first place has a height between 0 and 1, the next one
@@ -19,7 +18,7 @@ use crate::style::{Density, Style};
 const CELLS: f64 = 36.0;
 /// Where f is measured in a cell: in the middle of its eighths.
 const SAMPLES: usize = 8;
-/// Between those f may be stronger by this much.
+/// Between those f may be stronger by this much, and more with a large power.
 const HEADROOM: f64 = 1.4;
 /// No more places than this are tried for each point asked for.
 const TRIES: f64 = 12.0;
@@ -38,15 +37,11 @@ pub struct Plan {
     style: Style,
     /// Points in a cell for each unit of f.
     factor: f64,
-    /// Fog is as thick as it gets at this strength.
-    full: f64,
-    /// Puffs of fog in the whole block.
-    puffs: usize,
     /// Radius of the points.
     pub radius: f64,
 }
 
-/// A point, or a puff of fog.
+/// A point.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Dot {
     pub at: Point,
@@ -85,7 +80,7 @@ impl Plan {
     ) -> Option<Plan> {
         let [lo, hi] = bounds(parts)?;
         let longest = (0..3).map(|k| hi[k] - lo[k]).fold(0.0, f64::max);
-        if style.density == Density::Off || longest <= 0.0 {
+        if style.density != Density::Points || longest <= 0.0 {
             return None;
         }
         // A power of 2, so that it rarely changes when a shape does.
@@ -102,7 +97,7 @@ impl Plan {
         let strengths: Vec<f64> = parallel::map(&cells, |&cell| {
             let inside = samples(cell, side).filter(|&p| field.solid(p).0 < 0.0);
             let average = |p| {
-                let sum: f64 = times.iter().map(|&t| style.measure.of(f(p, t))).sum();
+                let sum: f64 = times.iter().map(|&t| style.strength(f(p, t))).sum();
                 sum / times.len() as f64
             };
             inside.map(average).collect::<Vec<_>>()
@@ -114,32 +109,14 @@ impl Plan {
         if total <= 0.0 || !total.is_finite() {
             return None;
         }
-        // A tenth of everything is where f is stronger than this.
-        let mut sorted = strengths;
-        sorted.sort_by(f64::total_cmp);
-        let mut sum = 0.0;
-        let full = sorted.iter().find(|&&w| {
-            sum += w;
-            sum >= 0.9 * total
-        });
-        let full = full.copied().unwrap_or(1.0);
-
         let amount = f64::from(style.points);
-        let filled = sorted.len() as f64 / SAMPLES as f64;
-        let radius = f64::from(style.point_size)
-            * match style.density {
-                // Wide enough to run together.
-                Density::Fog => 2.0 * side * (filled / amount).cbrt(),
-                _ => 0.0032 * longest,
-            };
+        let radius = f64::from(style.point_size) * 0.0032 * longest;
         Some(Plan {
             size: std::array::from_fn(|k| (to[k] - from[k]) as usize),
             side,
             field,
             style: *style,
             factor: amount * SAMPLES as f64 / total,
-            full,
-            puffs: (amount * (cells.len() as f64 / filled).min(TRIES)) as usize,
             cells,
             radius,
         })
@@ -147,10 +124,7 @@ impl Plan {
 
     /// The points for `f`.
     pub fn dots(&self, f: impl Fn(Point) -> f64 + Sync) -> Vec<Dot> {
-        let strength = |p| self.style.measure.of(f(p));
-        if self.style.density == Density::Fog {
-            return self.fog(f);
-        }
+        let strength = |p| self.style.strength(f(p));
         let tries: Vec<f64> = {
             let most = parallel::map(&self.cells, |&cell| {
                 if self.outside(cell) {
@@ -158,8 +132,9 @@ impl Plan {
                 }
                 samples(cell, self.side).map(strength).fold(0.0, f64::max)
             });
+            let headroom = HEADROOM.powf(f64::from(self.style.power).max(1.0));
             (0..most.len())
-                .map(|i| HEADROOM * self.factor * self.around(&most, i))
+                .map(|i| headroom * self.factor * self.around(&most, i))
                 .collect()
         };
         // If f is far too strong somewhere, that place is not filled.
@@ -183,7 +158,7 @@ impl Plan {
                     continue;
                 }
                 let value = f(at);
-                let w = self.style.measure.of(value);
+                let w = self.style.strength(value);
                 let alpha = ((self.factor * w / height - 1.0) / SOFT).clamp(0.0, 1.0);
                 if alpha > 0.0 {
                     out.push(Dot {
@@ -198,27 +173,6 @@ impl Plan {
         .into_iter()
         .flatten()
         .collect()
-    }
-
-    /// Puffs in places that are spread as evenly as can be, or it would look
-    /// lumpy (Roberts's R3 sequence).
-    fn fog(&self, f: impl Fn(Point) -> f64 + Sync) -> Vec<Dot> {
-        const STEP: Point = [0.819_172_513, 0.671_043_606, 0.549_700_477];
-        let corner = self.cells[0];
-        let all: Vec<usize> = (0..self.puffs).collect();
-        let puff = |&i: &usize| {
-            let at: Point = std::array::from_fn(|k| {
-                let share = (0.5 + i as f64 * STEP[k]).fract();
-                (f64::from(corner[k]) + share * self.size[k] as f64) * self.side
-            });
-            if self.field.solid(at).0 >= 0.0 {
-                return None;
-            }
-            let value = f(at);
-            let alpha = (self.style.measure.of(value) / self.full).min(1.0) as f32;
-            (alpha > 0.002).then_some(Dot { at, value, alpha })
-        };
-        parallel::map(&all, puff).into_iter().flatten().collect()
     }
 
     /// Whether all of a cell is outside the shapes.
@@ -299,6 +253,12 @@ mod tests {
         };
         let d = dots(&block(), &square, x);
         near(share(&d, |p| x(p).abs() < 0.5), 0.125);
+        // The square, raised to 1.5 or to 4: |x|³ and x⁸.
+        for (power, inside) in [(1.5, 0.5_f64.powi(4)), (4.0, 0.5_f64.powi(9))] {
+            let d = dots(&block(), &Style { power, ..square }, x);
+            near(share(&d, |p| x(p).abs() < 0.5), inside);
+            near(d.len() as f64 / 20_000.0, 1.0);
+        }
         // Concentrated in a small part, there are still a lot of them.
         let d = dots(&block(), &POINTS, |p| (-4.0 * x(p).abs() * half[0]).exp());
         assert!(d.len() > 15_000, "{}", d.len());
@@ -315,11 +275,9 @@ mod tests {
         hole.op = Op::Subtract;
         parts.push(hole);
         let field = Field::new(&parts);
-        for density in [Density::Points, Density::Fog] {
-            let d = dots(&parts, &Style { density, ..POINTS }, |_| 1.0);
-            assert!(d.len() > 10_000);
-            assert!(d.iter().all(|d| field.solid(d.at).0 < 0.0));
-        }
+        let d = dots(&parts, &POINTS, |_| 1.0);
+        assert!(d.len() > 10_000);
+        assert!(d.iter().all(|d| field.solid(d.at).0 < 0.0));
     }
 
     #[test]

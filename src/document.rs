@@ -34,7 +34,7 @@ impl Default for Document {
     fn default() -> Self {
         Document {
             f: crate::field::EXAMPLES[0].1.into(),
-            field: vectors::EXAMPLES[0].1.map(String::from),
+            field: vectors::FIRST.map(String::from),
             parts: vec![Part::new(Preset::Block.slice_box())],
             selected: 0,
             handles: true,

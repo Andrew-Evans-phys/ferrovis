@@ -1,0 +1,32 @@
+// Water flows smoothly past a ball, seen in a cut through its middle. The color
+// is the speed: fastest beside the ball, and still in front of it and behind it.
+clear();
+let tank = add("Block");
+tank.at(0, 3, 0);
+tank.size_x = 16;
+tank.size_y = 6;
+tank.size_z = 10;
+let ball = add("Sphere");
+ball.op = "Subtract";
+ball.radius = 2;
+ball.at(0, 0, 0);
+vectors.x = "step(r-1.99) (1 + 4/r^3 - 12x^2/r^5)";
+vectors.y = "step(r-1.99) (-12x y/r^5)";
+vectors.z = "step(r-1.99) (-12x z/r^5)";
+vectors.on = true;
+vectors.source = "Typed F";
+vectors.inside = "Nothing";
+vectors.surface = "Streamlines";
+vectors.color = "Strength";
+vectors.palette = "Gray";
+vectors.spacing = 1;
+vectors.line_length = 40;
+vectors.flow = true;
+look.palette = "Plasma";
+look.opacity = 0.8;
+look.contours = 0;
+look.hidden = 0;
+look.inner = 0;
+look.glow = 0.3;
+scene.range = 1.5;
+scene.handles = false;

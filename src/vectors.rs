@@ -111,26 +111,8 @@ impl Vectors {
     }
 }
 
-/// Fields to pick from: a name and the three components.
-pub const EXAMPLES: [(&str, [&str; 3]); 7] = [
-    ("Vortex", ["-y", "x", "0"]),
-    ("Helix", ["-y", "x", "3"]),
-    (
-        "Dipole",
-        ["3x z/(r^5 + 1)", "3y z/(r^5 + 1)", "(3z^2 - r^2)/(r^5 + 1)"],
-    ),
-    (
-        "ABC flow",
-        ["sin(z) + cos(y)", "sin(x) + cos(z)", "sin(y) + cos(x)"],
-    ),
-    // Scaled to a third and moved to fit about the origin.
-    (
-        "Lorenz",
-        ["10(y - x)", "x(3 - 3z) - y", "3x y - 8/3 (z + 25/3)"],
-    ),
-    ("Sources", ["sin(x)", "sin(y)", "sin(z)"]),
-    ("Light wave", ["cos(z - 2t)", "sin(z - 2t)", "0"]),
-];
+/// The field to start with.
+pub const FIRST: [&str; 3] = ["-y", "x", "0"];
 
 /// The typed functions.
 pub struct Content {
@@ -632,6 +614,27 @@ mod tests {
 
     /// Pulses move: no point of a line changes a lot from one frame to the next,
     /// or from one point to the next, also where a loop closes.
+    /// Of many kinds: a name and the three components.
+    const EXAMPLES: [(&str, [&str; 3]); 7] = [
+        ("Vortex", ["-y", "x", "0"]),
+        ("Helix", ["-y", "x", "3"]),
+        (
+            "Dipole",
+            ["3x z/(r^5 + 1)", "3y z/(r^5 + 1)", "(3z^2 - r^2)/(r^5 + 1)"],
+        ),
+        (
+            "ABC flow",
+            ["sin(z) + cos(y)", "sin(x) + cos(z)", "sin(y) + cos(x)"],
+        ),
+        // Scaled to a third and moved to fit about the origin.
+        (
+            "Lorenz",
+            ["10(y - x)", "x(3 - 3z) - y", "3x y - 8/3 (z + 25/3)"],
+        ),
+        ("Sources", ["sin(x)", "sin(y)", "sin(z)"]),
+        ("Light wave", ["cos(z - 2t)", "sin(z - 2t)", "0"]),
+    ];
+
     #[test]
     fn pulses_are_smooth() {
         let parts = [Part::new(Preset::Block.slice_box())];
@@ -900,7 +903,7 @@ mod tests {
     }
 
     #[test]
-    fn examples_parse_and_have_a_strength() {
+    fn fields_parse_and_have_a_strength() {
         for (name, typed) in EXAMPLES {
             let c = content(typed, "x");
             let v = c.vector(Source::Typed, [1.0, 2.0, 3.0], 0.5);

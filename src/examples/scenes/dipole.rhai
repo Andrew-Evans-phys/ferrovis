@@ -1,0 +1,22 @@
+// The field of a planet, which comes out near one pole and goes in at the other.
+clear();
+let space = add("Sphere");
+space.radius = 9;
+let planet = add("Sphere").at(0, 0, 0);
+planet.op = "Subtract";
+planet.radius = 2;
+vectors.x = "3x z/(r^5 + 1)";
+vectors.y = "3y z/(r^5 + 1)";
+vectors.z = "(3z^2 - r^2)/(r^5 + 1)";
+vectors.on = true;
+vectors.source = "Typed F";
+vectors.inside = "Streamlines";
+vectors.surface = "Nothing";
+vectors.color = "Nothing";
+vectors.palette = "River";
+vectors.spacing = 2;
+vectors.line_length = 40;
+vectors.flow = true;
+vectors.width = 2;
+look.edges = 0.4;
+scene.handles = false;

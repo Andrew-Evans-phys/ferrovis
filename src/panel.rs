@@ -277,7 +277,18 @@ pub fn appearance(ui: &mut Ui, d: &mut Document) {
         ui.add_space(4.0);
         if d.style.density != Density::Off {
             ui.weak("Density");
-            for name in ["density_of", "points", "point_size", "point_opacity"] {
+            let points = d.style.density == Density::Points;
+            for name in [
+                "density_of",
+                "density_power",
+                "points",
+                "point_size",
+                "point_opacity",
+            ] {
+                // Fog has only an opacity.
+                if !points && ["points", "point_size"].contains(&name) {
+                    continue;
+                }
                 control(ui, SETTINGS, &format!("look.{name}"), d);
             }
             ui.add_space(4.0);

@@ -111,6 +111,15 @@ impl Camera {
         }))
     }
 
+    /// The ray through a place on screen, x and y from -1 to 1 with y up, is
+    /// `forward + x * right + y * up`. It is as long as it takes to get 1 farther
+    /// in front of the eye.
+    pub fn rays(&self, aspect: f64) -> [[f64; 3]; 3] {
+        let (right, up, forward) = self.basis();
+        let k = (self.fov_y / 2.0).tan();
+        [right.map(|c| c * k * aspect), up.map(|c| c * k), forward]
+    }
+
     /// Precomputes the projection for a view `size` pixels wide and tall.
     pub fn projector(&self, size: [f64; 2]) -> Projector {
         Projector {

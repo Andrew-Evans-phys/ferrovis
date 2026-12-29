@@ -343,12 +343,16 @@ pub const SETTINGS: &[Setting<Document>] = list![Document;
     "look.density_of", "By",
         "How f counts: its size, or its square, which for a wave function is the probability",
         Kind::Choice(|| names(&MEASURES)), (MEASURES style.measure);
-    "look.points", "Points", "How many points", Kind::Whole { min: 1000, max: 200_000 },
+    "look.density_power", "Power",
+        "The strength is raised to this: more than 1 draws the density together where f \
+         is strongest, less than 1 spreads it",
+        number(0.2, 8.0), (f32 style.power);
+    "look.points", "Points", "How many points; fog has none", Kind::Whole { min: 1000, max: 200_000 },
         (with |d| Value::Number(d.style.points as f64), |d, v| {
             d.style.points = v.number() as u32;
             Ok(())
         });
-    "look.point_size", "Point size", "Of points, or of the puffs of fog",
+    "look.point_size", "Point size", "Of the points",
         number(0.3, 5.0), (f32 style.point_size);
     "look.point_opacity", "Density opacity", "Opacity of the points or the fog",
         Kind::Share, (f32 style.point_opacity);

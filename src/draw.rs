@@ -10,7 +10,7 @@ use eframe::egui::{Color32, Vec2, vec2};
 use crate::camera::{NEAR, Projector};
 use crate::mesh::{Mesh, Point, cut_line};
 use crate::palette::Rgb;
-use crate::stage::{StageDot, StageMesh};
+use crate::stage::{StageDot, StageFog, StageMesh};
 
 pub fn color(c: Rgb, alpha: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(c.0, c.1, c.2, (alpha.clamp(0.0, 1.0) * 255.0) as u8)
@@ -89,13 +89,8 @@ impl Canvas {
     }
 
     /// Round points of the same `radius` in space, each with its color and its
-    /// opacity in view and behind a surface. `soft` ones fade toward their rim.
-    pub fn dots(
-        &mut self,
-        dots: impl Iterator<Item = (Point, Rgb, [f32; 2])>,
-        radius: f64,
-        soft: bool,
-    ) {
+    /// opacity in view and behind a surface.
+    pub fn dots(&mut self, dots: impl Iterator<Item = (Point, Rgb, [f32; 2])>, radius: f64) {
         let pixel = f64::from(1.0 / self.pixels_per_point);
         let mut all: Vec<(f32, StageDot)> = Vec::new();
         for (p, c, alpha) in dots {
@@ -120,11 +115,7 @@ impl Canvas {
                     depth,
                 ],
                 radius: [2.0 * wide / self.size.x, 2.0 * wide / self.size.y],
-                rim: if soft {
-                    1.0
-                } else {
-                    (pixel as f32 / wide).min(1.0)
-                },
+                rim: (pixel as f32 / wide).min(1.0),
                 alpha: alpha.map(|a| a * faint),
                 color: solid(c),
             };
@@ -133,6 +124,11 @@ impl Canvas {
         // The far ones first, so that near ones cover them.
         all.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         all.iter().for_each(|(_, dot)| self.out.dot(dot));
+    }
+
+    /// Fog goes over the washes and under the lines.
+    pub fn fog(&mut self, fog: StageFog) {
+        self.out.fog = Some(fog);
     }
 
     /// A line at constant width on screen, cut where it passes behind the

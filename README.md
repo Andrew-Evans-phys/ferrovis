@@ -25,8 +25,8 @@ the camera. Click a shape to select it. Squares stretch it, the cross moves it,
 the ring turns it. Spheres and the sides of cylinders stay round: their squares
 set the radius.
 
-The bar at the top has the function, and an Examples menu with functions and
-vector fields. If something changes with time, it has the clock too. The panel on
+The bar at the top has the function, and an Examples menu with functions,
+scenes and scripts. If something changes with time, it has the clock too. The panel on
 the right has everything else, with the finer settings under "More". Hold the
 pointer over a control to see what it does.
 
@@ -184,14 +184,23 @@ their surface. The look called Density switches it on and the surface off.
 
 - **Points:** the chance of a point is proportional to the strength of `f`
   there, the way the electron in an atom is usually drawn.
-- **Fog:** evenly spread, more opaque where `f` is stronger. It is as thick as it
-  gets where the strongest tenth of `f` is.
+- **Fog:** a cloud that is thicker where `f` is stronger, with light from above, so
+  that it has bright and dark sides and shadows. It is nearly as thick as it gets
+  where the strongest two fifths of `f` are.
 
 Under More, **By** chooses what counts as strength: the size of `f`, or its
 square. For a wave function choose the square, which is the probability. The color
-still shows the sign. The number of points, their size and their opacity are there
-too. In scripts: `look.density = "Points"`, `look.density_of = "Square of f"`,
-`look.points`, `look.point_size` and `look.point_opacity`.
+still shows the sign.
+
+**Power** raises that strength to a power, which sets how far the density
+spreads. More than 1 draws it together where `f` is strongest and clears away the
+faint outskirts; less than 1 spreads it out. At 1 it is the true probability. The
+number of points stays the same.
+
+The number of points and their size are under More too, and the opacity of the
+points or the fog. In scripts: `look.density = "Points"`,
+`look.density_of = "Square of f"`, `look.density_power = 2`, `look.points`,
+`look.point_size` and `look.point_opacity`.
 
 Cut the shapes to look inside. Flat slices have no inside, so they stay empty.
 
@@ -218,8 +227,8 @@ While the text has a mistake, the message says what is wrong and the last
 working function stays on screen. Undefined values (1/0, the square root of a
 negative) are left blank.
 
-To add an example, add a line to `EXAMPLES` in `src/field.rs` or
-`src/vectors.rs`. Wave functions and harmonics are whole scenes in
+To add an example function, add a line to `EXAMPLES` in `src/field.rs`. The other
+examples, from wave functions to vector fields, are whole scenes in
 `src/examples/scenes`, listed in `src/files.rs`; a scene you saved will do.
 
 ## How it works
@@ -268,7 +277,8 @@ shapes -> surfaces, cut or blended -> washes + contours -> triangles -> GPU + bl
 | `editor.rs`, `examples/` | the script editor and its examples | new |
 | `field.rs` | the examples, the value range | new |
 | `vectors.rs` | vector fields: arrows, streamlines, divergence, curl | new |
-| `density.rs` | f as points or fog | new |
+| `density.rs` | f as points | new |
+| `fog.rs` | f as fog, on a grid that the GPU walks through | new |
 | `waves.rs` | spherical harmonics and hydrogen states | new |
 | `fade.rs` | lets arrows and streamlines come and go gradually (`TIME`) | new |
 | `style.rs` | palettes, looks and opacities | new; first two palettes from `curvature.rs`, `kerr.rs`, `river.rs` |
