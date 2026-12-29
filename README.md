@@ -64,7 +64,7 @@ like this one, and remembers your variables: `let b = add("Sphere"); b.x = 3;`.
 ## Scripts
 
 The Script button opens the editor. Cmd+Enter runs the script, and a mistake is
-marked on its line. The Examples menu has five scripts to start from. Your own are
+marked on its line. The Examples menu has six scripts to start from. Your own are
 kept in `Ferrovis/Scripts`, and the functions in them can be used in the terminal
 and in other scripts.
 
@@ -114,17 +114,24 @@ cut anything themselves.
 Tick both to see them together, such as `f` with its gradient. An example takes the
 place of what is shown, and never switches on both by itself.
 
-The field
-is either three components that you type (x, y and z), in the same notation as
-`f`, or the gradient of `f`.
+The field is one of these:
+
+- **Typed F:** three components that you type (x, y and z), in the same notation
+  as `f`.
+- **Gradient of f:** where `f` rises fastest, and how fast.
+- **Curl of F:** the curl of the components that you typed. Its arrows lie along
+  the axis that the field turns around.
 
 - **Inside** and **On surface** each take arrows, streamlines or nothing, so the
   two can be combined. On the surface, arrows start there and point where the
   field does; streamlines follow the part of the field that lies in it, and end
   at sharp edges. Flat slices have no inside: with nothing on the surface, what
   is set for Inside goes there.
-- **Surface color** shows nothing, `f`, or the field's strength, divergence or
-  curl (its size). With Nothing, you look straight into the shapes.
+- **Surface color** shows nothing, `f`, or the strength, the divergence or the
+  size of the curl of the field. With Curl of F, divergence and curl are still
+  those of F, so you can compare. With Gradient of f, the divergence is the
+  Laplacian of `f`. With Nothing, you look straight into the shapes.
+- If a divergence or curl is 0 everywhere, the picture says so.
 - **Animate flow:** pulses run along the streamlines, faster where the field is
   stronger.
 - **By strength** (under More): at 0 all arrows are equally long, at 1 their

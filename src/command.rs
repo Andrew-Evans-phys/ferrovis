@@ -152,9 +152,10 @@ fn names<A>(list: &[(&'static str, A)]) -> Vec<&'static str> {
     list.iter().map(|(name, _)| *name).collect()
 }
 
-const SOURCES: [(&str, Source); 2] = [
+const SOURCES: [(&str, Source); 3] = [
     ("Typed F", Source::Typed),
     ("Gradient of f", Source::Gradient),
+    ("Curl of F", Source::Curl),
 ];
 const DRAWN: [(&str, Option<Drawn>); 3] = [
     ("Nothing", None),
@@ -260,14 +261,15 @@ pub const SETTINGS: &[Setting<Document>] = list![Document;
     "vectors.y", "y", "The y component of F", Kind::Formula, (text field[1]);
     "vectors.z", "z", "The z component of F", Kind::Formula, (text field[2]);
     "vectors.on", "Vector field", "Draw a vector field", Kind::Bool, (bool vectors.on);
-    "vectors.source", "Field", "Three typed components, or the gradient of f",
+    "vectors.source", "Field", "Three typed components, their curl, or the gradient of f",
         Kind::Choice(|| names(&SOURCES)), (SOURCES vectors.source);
     "vectors.inside", "Inside", "What to draw throughout the shapes",
         Kind::Choice(|| names(&DRAWN)), (DRAWN vectors.inside);
     "vectors.surface", "On surface", "What to draw on the surface of the shapes",
         Kind::Choice(|| names(&DRAWN)), (DRAWN vectors.surface);
     "vectors.color", "Surface color",
-        "What the surface shows: nothing, f, or the strength, divergence or curl (size) of F",
+        "What the surface shows: nothing, f, the strength of what is drawn, or the \
+         divergence of F or the size of its curl. With the gradient, F is the gradient",
         Kind::Choice(|| names(&SHOWN)),
         (with |d| name_of(&SHOWN, d.vectors.shown), |d, v| {
             d.vectors.shown = pick(&SHOWN, v);
