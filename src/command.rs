@@ -245,7 +245,7 @@ macro_rules! list {
 }
 
 /// These repeat what others say, so they are not saved.
-pub const REPEATED: [&str; 3] = ["look.preset", "radius", "height"];
+pub const REPEATED: [&str; 4] = ["look.preset", "scene.function", "radius", "height"];
 
 const ANY: Kind = number(f64::NEG_INFINITY, f64::INFINITY);
 /// Wide enough for everything that dragging a face can lead to.
@@ -338,6 +338,16 @@ pub const SETTINGS: &[Setting<Document>] = list![Document;
         Kind::Bool, (bool auto_range);
     "scene.time", "t", "The time t", ANY, (f64 t);
     "scene.playing", "Play", "Let time pass", Kind::Bool, (bool playing);
+    "scene.function", "Function",
+        "Color the surface by f. Turned off without a vector field, the field comes on",
+        Kind::Bool,
+        (with |d| Value::Bool(d.shows_function()), |d, v| {
+            d.show_only(v.on(), d.vectors.on);
+            Ok(())
+        });
+    "scene.handles", "Handles",
+        "Draw the points for dragging the selected shape, and its guide lines",
+        Kind::Bool, (bool handles);
     "scene.selected", "Selected", "The shape that has the handles, counted from 1",
         Kind::Whole { min: 1, max: MOST as u32 },
         (with |d| Value::Number(d.selected as f64 + 1.0), |d, v| {

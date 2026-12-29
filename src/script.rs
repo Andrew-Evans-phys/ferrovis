@@ -992,6 +992,27 @@ mod tests {
     }
 
     #[test]
+    fn the_function_can_be_switched() {
+        let shown = |text: &str| {
+            let d = once(text);
+            (d.shows_function(), d.vectors.on)
+        };
+        assert_eq!(shown("scene.function = false;"), (false, true));
+        assert_eq!(shown("vectors.on = true;"), (true, true));
+        assert_eq!(
+            shown("vectors.on = true; scene.function = false;"),
+            (false, true)
+        );
+        let back = "scene.function = false; scene.function = true;";
+        assert_eq!(shown(back), (true, true));
+        let toggle = "scene.function = false; scene.function = !scene.function;";
+        assert_eq!(shown(toggle), (true, true));
+        // Another color of the surface is left alone.
+        let d = once("vectors.on = true; vectors.color = \"Curl\"; scene.function = false;");
+        assert_eq!(d.vectors.shown, crate::vectors::Shown::Curl);
+    }
+
+    #[test]
     fn positions_as_lists() {
         let d = once(
             "let b = add(\"Sphere\"); let p = [3, 0, -2.5]; b.move_to(p, 1);

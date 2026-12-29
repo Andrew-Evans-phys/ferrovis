@@ -172,6 +172,7 @@ pub mod tests {
                 part(Solid::Sphere, [3.0; 3], Op::Subtract),
             ],
             selected: 1,
+            handles: false,
             style: Style {
                 palette: 4,
                 reversed: true,

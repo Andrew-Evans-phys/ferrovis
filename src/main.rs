@@ -997,7 +997,9 @@ impl App {
         let shape = &mut view.parts[view.selected].shape;
         let shift = ui.input(|i| i.modifiers.shift);
         let d = response.drag_delta();
-        if response.drag_started_by(PointerButton::Primary) && !shift {
+        if !view.handles {
+            self.grab = None;
+        } else if response.drag_started_by(PointerButton::Primary) && !shift {
             self.grab = ui
                 .input(|i| i.pointer.press_origin())
                 .and_then(|p| handles::at(&view.camera, shape, p, rect));
@@ -1059,10 +1061,12 @@ impl App {
         painter.add(StageCallback::new(0, mesh, rect, ppp, view.style.glow).shape(rect));
         // Handles and labels go on after the stage, so they stay crisp.
         let shape = &view.parts[self.doc.selected].shape;
-        if view.parts.len() > 1 {
-            handles::guide(&view.camera, shape, &painter, rect);
+        if d.handles {
+            if view.parts.len() > 1 {
+                handles::guide(&view.camera, shape, &painter, rect);
+            }
+            handles::paint(&view.camera, shape, self.grab, &painter, rect);
         }
-        handles::paint(&view.camera, shape, self.grab, &painter, rect);
         // Over the picture, so that nothing moves while you type.
         let corner = rect.left_top() + egui::vec2(12.0, 10.0);
         let font = egui::FontId::proportional(14.0);
@@ -1142,6 +1146,58 @@ mod tests {
         app.doc.vectors.on = false;
         app.refresh();
         assert_ne!(app.doc.range, 5.0);
+    }
+
+    /// Drags every spot on a line through the picture, handles and all.
+    #[test]
+    fn hidden_handles_cannot_be_dragged() {
+        for shown in [true, false] {
+            let ctx = egui::Context::default();
+            let mut app = App {
+                folder: None,
+                ..Default::default()
+            };
+            app.doc.handles = shown;
+            let (parts, camera) = (app.doc.parts.clone(), app.doc.camera);
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 900.0));
+            // Where one is: the middle of the picture is that of the view.
+            let stage = Rect::from_min_max(egui::pos2(0.0, 36.0), egui::pos2(624.0, 900.0));
+            let mut spots = Vec::new();
+            for x in (8..620).step_by(12) {
+                for y in (40..896).step_by(12) {
+                    let p = egui::pos2(x as f32, y as f32);
+                    if handles::at(&camera, &parts[0].shape, p, stage).is_some() {
+                        spots.push(p);
+                    }
+                }
+            }
+            assert!(!spots.is_empty());
+            for p in spots {
+                app.doc.camera = camera;
+                let to = p + egui::vec2(25.0, 25.0);
+                for event in [
+                    egui::Event::PointerMoved(p),
+                    button(p, true),
+                    egui::Event::PointerMoved(to),
+                    button(to, false),
+                ] {
+                    let input = egui::RawInput {
+                        screen_rect: Some(rect),
+                        events: vec![event],
+                        ..Default::default()
+                    };
+                    let mut output = ctx.run_ui(input, |ui| app.show(ui));
+                    output.textures_delta.clear();
+                }
+            }
+            assert_eq!(app.doc.parts != parts, shown);
+        }
     }
 
     #[test]

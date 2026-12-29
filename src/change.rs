@@ -130,6 +130,17 @@ pub fn describe(before: &Document, after: &Document) -> Vec<String> {
         out.push(format!("look.preset = \"{name}\";"));
         now.style = *style;
     }
+    // The switch says more than the color of the surface, if it is all there is
+    // to it.
+    if now.shows_function() != after.shows_function() {
+        let mut trial = now.clone();
+        let on = after.shows_function();
+        trial.show_only(on, now.vectors.on);
+        if trial.vectors.shown == after.vectors.shown {
+            out.push(format!("scene.function = {on};"));
+            now = trial;
+        }
+    }
     let quiet = ["scene.time", "scene.playing", "scene.selected"];
     for s in SETTINGS {
         let new = (s.get)(after);
@@ -230,6 +241,12 @@ mod tests {
         let add = |d: &mut Document| Action::Add(Preset::Sphere).apply(d).unwrap();
         assert_eq!(said(add), ["add(\"Sphere\");"]);
         assert_eq!(said(|d| d.parts[0].shape.center[1] = 2.0), ["s1.y = 2;"]);
+        // Switches as in the panel.
+        assert_eq!(
+            said(|d| d.show_only(false, false)),
+            ["scene.function = false;"]
+        );
+        assert_eq!(said(|d| d.show_only(true, true)), ["vectors.on = true;"]);
         assert!(said(|d| (d.t, d.camera.yaw) = (3.0, 2.0)).is_empty());
     }
 

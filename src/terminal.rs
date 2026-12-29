@@ -700,6 +700,7 @@ mod tests {
             ("look.glow", "look.glow"),
             ("look preset solid", "look.preset = \"solid\";"),
             ("vectors on yes", "vectors.on = true;"),
+            ("scene function off", "scene.function = false;"),
             ("vectors x -sin(y)", "vectors.x = \"-sin(y)\";"),
             ("s1 x -2", "s1.x = -2;"),
             ("s1 move_to 3 0 2 1.5", "s1.move_to(3, 0, 2, 1.5)"),
@@ -765,6 +766,7 @@ mod tests {
             ("let a = ".into(), vec!["look.glow".into()])
         );
         assert_eq!(find("look gl").1, ["glow"]);
+        assert_eq!(find("scene.fu").1, ["scene.function"]);
         assert_eq!(
             find("s1.move").1,
             ["s1.move_down(", "s1.move_to(", "s1.move_up("]
