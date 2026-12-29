@@ -113,6 +113,11 @@ cut anything themselves.
 **Function** and **Vector field**, at the top of the panel, switch each on or off.
 Tick both to see them together, such as `f` with its gradient. An example takes the
 place of what is shown, and never switches on both by itself.
+In scripts the switches are `scene.function` and `vectors.on`.
+
+For a clean picture, untick **Handles** next to them. That hides the points for
+dragging and the thin guide lines; in scripts it is `scene.handles = false`. The
+white edges have their own setting: **Edges** under Appearance, More.
 
 The field is one of these:
 

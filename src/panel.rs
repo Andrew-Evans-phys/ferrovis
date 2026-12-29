@@ -205,7 +205,8 @@ fn numbers(ui: &mut Ui, part: &mut Part) {
     });
 }
 
-/// Switches for the function and the vector field: one of them or both.
+/// Switches for the function and the vector field, one of them or both, and for
+/// the handles.
 pub fn shown(ui: &mut Ui, d: &mut Document) {
     let (mut function, mut field) = (d.shows_function(), d.vectors.on);
     ui.horizontal(|ui| {
@@ -216,6 +217,7 @@ pub fn shown(ui: &mut Ui, d: &mut Document) {
         if a.changed() || b.changed() {
             d.show_only(function, field);
         }
+        control(ui, SETTINGS, "scene.handles", d);
     });
 }
 
@@ -362,7 +364,7 @@ mod tests {
     fn click_everywhere(start: &Document, show: impl Fn(&mut Ui, &mut Document)) -> Vec<Document> {
         let spots = (4..440)
             .step_by(8)
-            .flat_map(|y| [12, 60, 100, 150].map(|x| (x, y)));
+            .flat_map(|y| [12, 60, 100, 150, 200].map(|x| (x, y)));
         let mut out = Vec::new();
         for (x, y) in spots {
             for below in [30, 55, 80] {
@@ -412,6 +414,7 @@ mod tests {
         let fields = click_everywhere(&on, |ui, d| vectors(ui, d, 1.0));
         let switched = click_everywhere(&on, shown);
         assert!(any(&switched, |d| !d.vectors.on));
+        assert!(any(&switched, |d| !d.handles));
         assert!(any(&switched, |d| d.vectors.on && !d.shows_function()));
         assert!(any(&fields, |d| d.vectors.source == Source::Gradient));
         assert!(any(&fields, |d| d.vectors.surface.is_some()));

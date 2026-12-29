@@ -17,6 +17,8 @@ pub struct Document {
     pub parts: Vec<Part>,
     /// The shape that has the handles, as its place in `parts`.
     pub selected: usize,
+    /// Whether its handles are drawn, and can be dragged.
+    pub handles: bool,
     pub style: Style,
     pub vectors: Vectors,
     pub camera: Camera,
@@ -35,6 +37,7 @@ impl Default for Document {
             field: vectors::EXAMPLES[0].1.map(String::from),
             parts: vec![Part::new(Preset::Block.slice_box())],
             selected: 0,
+            handles: true,
             style: Style::RIVER,
             vectors: Vectors::default(),
             camera: Camera::default(),
