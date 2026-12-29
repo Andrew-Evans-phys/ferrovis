@@ -1,0 +1,23 @@
+// Rolls in a layer that is heated from below. f is how fast it rises.
+clear();
+let layer = add("Block");
+layer.size_x = 16;
+layer.size_y = 9;
+layer.size_z = 4;
+scene.f = "cos(pi x/4) cos(pi z/4)";
+vectors.x = "sin(pi x/4) sin(pi z/4)";
+vectors.y = "0";
+vectors.z = "cos(pi x/4) cos(pi z/4)";
+vectors.on = true;
+vectors.source = "Typed F";
+vectors.inside = "Nothing";
+vectors.surface = "Streamlines";
+vectors.color = "f";
+vectors.palette = "Gray";
+vectors.flow = true;
+look.palette = "Cool to warm";
+look.opacity = 0.5;
+look.contours = 0;
+look.hidden = 0;
+look.inner = 0;
+scene.handles = false;

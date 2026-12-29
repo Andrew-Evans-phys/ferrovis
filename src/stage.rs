@@ -7,7 +7,8 @@
 //! 1. **Scene:** the triangles from [`crate::draw::Canvas`], drawn onto black
 //!    at full resolution. The washes come first and fill a depth buffer. Then
 //!    the dots and the lines are drawn twice: faintly where a wash is in front of them, and
-//!    brightly where none is.
+//!    brightly where none is. Fog comes between the washes and the lines, from
+//!    a texture of half the size.
 //! 2. **Bright pass:** what is brighter than [`BLOOM_THRESHOLD`], at half
 //!    resolution.
 //! 3. **Tight layer:** a Gaussian blur at half resolution.
@@ -22,6 +23,8 @@ use std::sync::Arc;
 use eframe::egui::{self, Color32, Rect, Shape};
 use eframe::egui_wgpu::wgpu::util::DeviceExt;
 use eframe::egui_wgpu::{self, wgpu};
+
+use crate::fog::Volume;
 
 /// Bloom keeps what is brighter than this (27% luma).
 pub const BLOOM_THRESHOLD: f32 = 0.27;
@@ -49,6 +52,14 @@ pub struct StageMesh {
     washes: Vec<u32>,
     lines: Vec<u32>,
     dots: Vec<u8>,
+    pub fog: Option<StageFog>,
+}
+
+/// Fog as the GPU takes it: see `Fog` in `stage.wgsl`.
+#[derive(Debug, Clone)]
+pub struct StageFog {
+    pub volume: Arc<Volume>,
+    pub params: Vec<f32>,
 }
 
 /// A round dot that faces the eye.
@@ -169,6 +180,10 @@ pub struct StageRenderer {
     seen: wgpu::RenderPipeline,
     /// Behind a wash, and in view.
     dots: [wgpu::RenderPipeline; 2],
+    fog_layout: wgpu::BindGroupLayout,
+    fog: wgpu::RenderPipeline,
+    /// Lays the fog over the scene.
+    over: wgpu::RenderPipeline,
     bright: wgpu::RenderPipeline,
     blur: wgpu::RenderPipeline,
     copy: wgpu::RenderPipeline,
@@ -183,6 +198,10 @@ struct Targets {
     depth: wgpu::TextureView,
     half: [wgpu::TextureView; 2],
     quarter: [wgpu::TextureView; 2],
+    /// Fog before it is laid over the scene, and the group for that.
+    fog: (wgpu::TextureView, wgpu::BindGroup),
+    /// The volume on the GPU, and the group that goes with it.
+    volume: Option<(Arc<Volume>, wgpu::Buffer, wgpu::BindGroup)>,
     /// Bright, tight h, tight v, down, wide h, wide v: (group, output).
     passes: Vec<(wgpu::BindGroup, Post)>,
     composite: wgpu::BindGroup,
@@ -363,6 +382,64 @@ impl StageRenderer {
                 Some((compare, false)),
             )
         });
+        let fog_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("block_fog"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                    },
+                    ..texture(0)
+                },
+                wgpu::BindGroupLayoutEntry {
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    ..texture(1)
+                },
+                wgpu::BindGroupLayoutEntry {
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    ..texture(3)
+                },
+                wgpu::BindGroupLayoutEntry {
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    ..texture(4)
+                },
+            ],
+        });
+        let fog_group = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("block_fog"),
+            bind_group_layouts: &[Some(&fog_layout)],
+            immediate_size: 0,
+        });
+        let fog = pipeline(
+            "block_fog",
+            &fog_group,
+            "vs_full",
+            &[],
+            "fs_fog",
+            HDR,
+            None,
+            None,
+        );
+        let over = pipeline(
+            "block_over",
+            &post_layout,
+            "vs_full",
+            &[],
+            "fs_over",
+            HDR,
+            lines,
+            Some((wgpu::CompareFunction::Always, false)),
+        );
         let post = |label, fs| pipeline(label, &post_layout, "vs_full", &[], fs, HDR, None, None);
         let bright = post("block_bright", "fs_bright");
         let blur = post("block_blur", "fs_blur");
@@ -389,6 +466,9 @@ impl StageRenderer {
             hidden,
             seen,
             dots,
+            fog_layout,
+            fog,
+            over,
             bright,
             blur,
             copy,
@@ -462,17 +542,53 @@ impl StageRenderer {
             t.counts = [washes, lines, (call.mesh.dots.len() / DOT_SIZE) as u32];
         }
 
+        if let Some(fog) = &call.mesh.fog {
+            let params: Vec<u8> = fog.params.iter().flat_map(|f| f.to_ne_bytes()).collect();
+            match &t.volume {
+                Some((v, buffer, _)) if Arc::ptr_eq(v, &fog.volume) => {
+                    queue.write_buffer(buffer, 0, &params);
+                }
+                _ => {
+                    let made = make_volume(
+                        device,
+                        queue,
+                        &self.fog_layout,
+                        &self.sampler,
+                        &t.depth,
+                        &fog.volume,
+                        &params,
+                    );
+                    t.volume = Some((Arc::clone(&fog.volume), made.0, made.1));
+                }
+            }
+        } else {
+            t.volume = None;
+        }
+
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("block_stage"),
         });
         {
-            let mut pass = begin(&mut encoder, &t.scene, Some(&t.depth), "block_scene");
             let [washes, lines, dots] = t.counts;
+            let mut pass = begin(&mut encoder, &t.scene, Some(&t.depth), true, "block_scene");
             if let (Some(v), Some(i)) = (&t.vertices, &t.indices) {
                 pass.set_vertex_buffer(0, v.slice(..));
                 pass.set_index_buffer(i.slice(..), wgpu::IndexFormat::Uint32);
                 pass.set_pipeline(&self.wash);
                 pass.draw_indexed(0..washes, 0, 0..1);
+            }
+            if let Some((_, _, group)) = &t.volume {
+                // The fog has to know how far away the washes are.
+                drop(pass);
+                let mut fog = begin(&mut encoder, &t.fog.0, None, true, "block_fog");
+                fog.set_pipeline(&self.fog);
+                fog.set_bind_group(0, group, &[]);
+                fog.draw(0..3, 0..1);
+                drop(fog);
+                pass = begin(&mut encoder, &t.scene, Some(&t.depth), false, "block_scene");
+                pass.set_pipeline(&self.over);
+                pass.set_bind_group(0, &t.fog.1, &[]);
+                pass.draw(0..3, 0..1);
             }
             if let Some(d) = &t.dots {
                 pass.set_vertex_buffer(0, d.slice(..));
@@ -501,7 +617,7 @@ impl StageRenderer {
                 Post::WideH => (&self.blur, &t.quarter[1]),
                 Post::WideV => (&self.blur, &t.quarter[0]),
             };
-            let mut pass = begin(&mut encoder, out, None, "block_post");
+            let mut pass = begin(&mut encoder, out, None, true, "block_post");
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, group, &[]);
             pass.draw(0..3, 0..1);
@@ -621,8 +737,12 @@ impl StageRenderer {
             &quarter[0],
             [0.0, 0.0, BLOOM_STRENGTH, 0.0],
         );
+        let fog = tex(hw, hh, HDR, "block_fog");
+        let over = group(&fog, &fog, &fog, [0.0; 4]).0;
         Targets {
             size,
+            fog: (fog, over),
+            volume: None,
             scene,
             depth,
             half,
@@ -667,11 +787,74 @@ fn upload(
     queue.write_buffer(buffer.as_ref().expect("made above"), 0, data);
 }
 
-/// A render pass that clears `view` to black, and `depth` to far away.
+/// The buffer for the parameters of a fog, and its bind group.
+fn make_volume(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    depth: &wgpu::TextureView,
+    volume: &Volume,
+    params: &[u8],
+) -> (wgpu::Buffer, wgpu::BindGroup) {
+    let [width, height, depth_or_array_layers] = volume.size;
+    let texture = device.create_texture_with_data(
+        queue,
+        &wgpu::TextureDescriptor {
+            label: Some("block_volume"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: HDR,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        },
+        wgpu::util::TextureDataOrder::LayerMajor,
+        &volume.texels,
+    );
+    let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("block_fog"),
+        contents: params,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    });
+    let view = texture.create_view(&Default::default());
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("block_fog"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(depth),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: buffer.as_entire_binding(),
+            },
+        ],
+    });
+    (buffer, group)
+}
+
+/// A render pass that clears `view` to black, and `depth` to far away. Or that
+/// goes on where the last one ended, if not `fresh`.
 fn begin<'a>(
     encoder: &'a mut wgpu::CommandEncoder,
     view: &'a wgpu::TextureView,
     depth: Option<&'a wgpu::TextureView>,
+    fresh: bool,
     label: &str,
 ) -> wgpu::RenderPass<'a> {
     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -680,7 +863,11 @@ fn begin<'a>(
             view,
             resolve_target: None,
             ops: wgpu::Operations {
-                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                load: if fresh {
+                    wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+                } else {
+                    wgpu::LoadOp::Load
+                },
                 store: wgpu::StoreOp::Store,
             },
             depth_slice: None,
@@ -688,8 +875,12 @@ fn begin<'a>(
         depth_stencil_attachment: depth.map(|view| wgpu::RenderPassDepthStencilAttachment {
             view,
             depth_ops: Some(wgpu::Operations {
-                load: wgpu::LoadOp::Clear(0.0),
-                store: wgpu::StoreOp::Discard,
+                load: if fresh {
+                    wgpu::LoadOp::Clear(0.0)
+                } else {
+                    wgpu::LoadOp::Load
+                },
+                store: wgpu::StoreOp::Store,
             }),
             stencil_ops: None,
         }),

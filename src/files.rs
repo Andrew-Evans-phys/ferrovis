@@ -185,14 +185,16 @@ pub fn read(text: &str) -> Result<Document, String> {
 
 /// Scenes to pick from, under what they are about.
 #[rustfmt::skip]
-pub const EXAMPLES: [(&str, &[(&str, &str)]); 2] = [
+pub const EXAMPLES: [(&str, &[(&str, &str)]); 6] = [
     ("Wave functions", &[
         ("Hydrogen 3d", include_str!("examples/scenes/hydrogen_3d.rhai")),
         ("Hydrogen 4f", include_str!("examples/scenes/hydrogen_4f.rhai")),
         ("Hydrogen 3s, cut open", include_str!("examples/scenes/hydrogen_cut.rhai")),
         ("Between 1s and 2p", include_str!("examples/scenes/transition.rhai")),
+        ("Hybrid of 2s and 2p", include_str!("examples/scenes/hybrid.rhai")),
         ("Molecular bond", include_str!("examples/scenes/bond.rhai")),
         ("Particle in a box", include_str!("examples/scenes/box.rhai")),
+        ("Particle in a bowl", include_str!("examples/scenes/oscillator.rhai")),
         ("Wave packet", include_str!("examples/scenes/packet.rhai")),
         ("Two slits", include_str!("examples/scenes/slits.rhai")),
     ]),
@@ -201,6 +203,34 @@ pub const EXAMPLES: [(&str, &[(&str, &str)]); 2] = [
         ("As lobes", include_str!("examples/scenes/lobes.rhai")),
         ("Ringing sphere", include_str!("examples/scenes/drum.rhai")),
         ("Multipole", include_str!("examples/scenes/multipole.rhai")),
+    ]),
+    ("Electricity and magnetism", &[
+        ("Four charges", include_str!("examples/scenes/quadrupole.rhai")),
+        ("Two wires", include_str!("examples/scenes/wires.rhai")),
+        ("Antenna", include_str!("examples/scenes/antenna.rhai")),
+    ]),
+    ("Flow", &[
+        ("Past a ball", include_str!("examples/scenes/past_ball.rhai")),
+        ("Tornado", include_str!("examples/scenes/tornado.rhai")),
+        ("Convection", include_str!("examples/scenes/convection.rhai")),
+    ]),
+    ("Vector fields", &[
+        ("Smoke ring", include_str!("examples/scenes/vortex.rhai")),
+        ("Linked rings", include_str!("examples/scenes/rings.rhai")),
+        ("Helix", include_str!("examples/scenes/helix.rhai")),
+        ("Dipole", include_str!("examples/scenes/dipole.rhai")),
+        ("ABC flow", include_str!("examples/scenes/abc.rhai")),
+        ("Lorenz", include_str!("examples/scenes/lorenz.rhai")),
+        ("Sources and sinks", include_str!("examples/scenes/sources.rhai")),
+        ("Light wave", include_str!("examples/scenes/light.rhai")),
+    ]),
+    ("Surfaces and patterns", &[
+        ("Gyroid of points", include_str!("examples/scenes/gyroid.rhai")),
+        ("Chmutov surface", include_str!("examples/scenes/chmutov.rhai")),
+        ("Heart", include_str!("examples/scenes/heart.rhai")),
+        ("Crystal", include_str!("examples/scenes/crystal.rhai")),
+        ("Galaxy", include_str!("examples/scenes/galaxy.rhai")),
+        ("Melted balls", include_str!("examples/scenes/melting.rhai")),
     ]),
 ];
 
@@ -272,6 +302,7 @@ pub mod tests {
                 glow: 2.2,
                 density: Density::Fog,
                 measure: Measure::Square,
+                power: 2.5,
                 points: 12_345,
                 point_size: 1.7,
                 point_opacity: 0.35,

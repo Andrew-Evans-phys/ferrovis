@@ -139,16 +139,6 @@ pub enum Measure {
     Square,
 }
 
-impl Measure {
-    pub fn of(self, v: f64) -> f64 {
-        let w = match self {
-            Measure::Size => v.abs(),
-            Measure::Square => v * v,
-        };
-        if w.is_finite() { w } else { 0.0 }
-    }
-}
-
 /// Opacities run from 0 to 1.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Style {
@@ -173,6 +163,9 @@ pub struct Style {
     pub glow: f32,
     pub density: Density,
     pub measure: Measure,
+    /// The strength of f is raised to this. More than 1 draws the density
+    /// together where f is strongest, less than 1 spreads it.
+    pub power: f32,
     /// How many points, on average over time.
     pub points: u32,
     /// Their size, 1 being the usual one.
@@ -181,6 +174,21 @@ pub struct Style {
 }
 
 impl Style {
+    /// The power of the size of f that the density goes with.
+    pub fn exponent(&self) -> f64 {
+        let of_size = match self.measure {
+            Measure::Size => 1.0,
+            Measure::Square => 2.0,
+        };
+        of_size * f64::from(self.power)
+    }
+
+    /// How dense it is where f is `v`, up to a factor.
+    pub fn strength(&self, v: f64) -> f64 {
+        let w = v.abs().powf(self.exponent());
+        if w.is_finite() { w } else { 0.0 }
+    }
+
     /// Ferrodesic's River tab: faint wash, bright colored contours, also
     /// inside.
     pub const RIVER: Style = Style {
@@ -198,6 +206,7 @@ impl Style {
         glow: 1.0,
         density: Density::Off,
         measure: Measure::Size,
+        power: 1.0,
         points: 40_000,
         point_size: 1.0,
         point_opacity: 0.8,

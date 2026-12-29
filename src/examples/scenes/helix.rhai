@@ -1,0 +1,20 @@
+// Around and along at once, like a charged particle in a magnetic field.
+clear();
+let tube = add("Cylinder");
+tube.radius = 4.5;
+tube.height = 16;
+vectors.x = "-y";
+vectors.y = "x";
+vectors.z = "2";
+vectors.on = true;
+vectors.source = "Typed F";
+vectors.inside = "Streamlines";
+vectors.surface = "Nothing";
+vectors.color = "Nothing";
+vectors.palette = "Viridis";
+vectors.spacing = 2.5;
+vectors.line_length = 80;
+vectors.width = 2.5;
+vectors.flow = true;
+look.edges = 0.2;
+scene.handles = false;

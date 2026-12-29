@@ -14,6 +14,7 @@ use crate::density::{Dot, Plan};
 use crate::draw::{Canvas, Pen, color};
 use crate::fade::{self, Crowd};
 use crate::field::Scale;
+use crate::fog::{self, Grid, Volume};
 use crate::mesh::{Mesh, Point, between, join};
 use crate::palette;
 use crate::parallel;
@@ -49,7 +50,7 @@ struct Paint {
 
 type PaintKey = (Style, f64, Scale, u64, Shown, Source);
 /// What the places of points depend on, other than the shapes.
-type PlanKey = (Density, Measure, u32, f32, u64, &'static [f64]);
+type PlanKey = (Density, Measure, f32, u32, f32, u64, &'static [f64]);
 type StrokesKey = (Vectors, f64, Scale, u64);
 type MeshKey = (Camera, Vec2, f32, f64);
 
@@ -60,6 +61,9 @@ pub struct Picture {
     paint: Option<(PaintKey, Paint)>,
     /// Where points of the density may be.
     plan: Option<(PlanKey, Option<Plan>)>,
+    /// Where fog is measured, and the fog.
+    grid: Option<(PlanKey, Option<Grid>)>,
+    volume: Option<(f64, Arc<Volume>)>,
     /// The points, and when they are for.
     dots: Option<(f64, Vec<Dot>)>,
     strokes: Option<StrokesKey>,
@@ -91,6 +95,7 @@ impl Picture {
             self.skin = Some((view.parts.clone(), skin(&view.parts)));
             self.paint = None;
             self.plan = None;
+            self.grid = None;
             self.moved = true;
         }
         let skin = &self.skin.as_ref().expect("made above").1;
@@ -136,6 +141,7 @@ impl Picture {
         let key = (
             density,
             s.measure,
+            s.power,
             s.points,
             s.point_size,
             view.edit,
@@ -154,6 +160,19 @@ impl Picture {
             self.mesh = None;
         }
         let dots = &self.dots.as_ref().expect("made above").1;
+        if !matches!(&self.grid, Some((k, _)) if *k == key) {
+            let style = Style { density, ..*s };
+            self.grid = Some((key, Grid::new(&view.parts, &style, view.times, f)));
+            self.volume = None;
+            self.mesh = None;
+        }
+        let grid = &self.grid.as_ref().expect("made above").1;
+        if let Some(grid) = grid
+            && !matches!(&self.volume, Some((at, _)) if *at == t)
+        {
+            self.volume = Some((t, Arc::new(grid.fill(|p| f(p, t)))));
+            self.mesh = None;
+        }
 
         let key = (v, t, view.strength, view.edit);
         if self.moved || self.strokes != Some(key) {
@@ -205,6 +224,19 @@ impl Picture {
         let through = 1.0 - painted * view.style.surface;
         if let Some(plan) = plan {
             draw_dots(&mut canvas, dots, plan.radius, view, painted, through);
+        }
+        if let Some((_, volume)) = &self.volume {
+            let aspect = f64::from(size.x / size.y);
+            let (style, scale) = (&view.style, view.scale);
+            let shares = [painted, through];
+            canvas.fog(fog::seen(
+                volume,
+                &view.camera,
+                aspect,
+                style,
+                scale,
+                shares,
+            ));
         }
         draw_strokes(&mut canvas, &self.crowd, view, through, self.flowing);
         let mesh = Arc::new(canvas.finish());
@@ -318,15 +350,13 @@ fn draw_dots(
     painted: f32,
     through: f32,
 ) {
-    let fog = view.style.density == Density::Fog;
-    // Many puffs lie behind each other.
-    let most = painted * view.style.point_opacity * if fog { 0.1 } else { 1.0 };
+    let most = painted * view.style.point_opacity;
     let dots = dots.iter().map(|d| {
         let c = view.style.color(view.scale.level(d.value));
         let alpha = d.alpha * most;
         (d.at, c, [alpha, alpha * through])
     });
-    canvas.dots(dots, radius, fog);
+    canvas.dots(dots, radius);
 }
 
 /// Less of a color, but never nothing of one that was there: that would mean

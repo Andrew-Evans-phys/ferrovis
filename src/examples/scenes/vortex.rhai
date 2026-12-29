@@ -1,0 +1,20 @@
+// A smoke ring: air goes up through the middle, and around the ring back down.
+clear();
+let room = add("Cylinder");
+room.radius = 8;
+room.height = 10;
+vectors.x = "x z / (4 + (sqrt(x^2+y^2) - 4)^2 + z^2)";
+vectors.y = "y z / (4 + (sqrt(x^2+y^2) - 4)^2 + z^2)";
+vectors.z = "4(4 - sqrt(x^2+y^2)) / (4 + (sqrt(x^2+y^2) - 4)^2 + z^2)";
+vectors.on = true;
+vectors.source = "Typed F";
+vectors.inside = "Streamlines";
+vectors.surface = "Nothing";
+vectors.color = "Nothing";
+vectors.palette = "Plasma";
+vectors.spacing = 2;
+vectors.line_length = 30;
+vectors.width = 2;
+vectors.flow = true;
+look.edges = 0.2;
+scene.handles = false;
