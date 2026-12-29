@@ -206,14 +206,35 @@ pub struct Stroke {
     /// How visible each point is, from 0 to 1. Near a border it fades, so that
     /// nothing appears or vanishes at once when the border moves.
     pub alpha: Vec<f32>,
-    /// The time to get from the start to each point with the flow, which has a
-    /// speed of [`SPEED`] where the field is at full strength.
+    /// How many pulses are between the start and each point. They are farther
+    /// apart, and so faster, where the field is stronger.
     pub clock: Vec<f32>,
     /// Arrowheads: at which point, and from where to where.
     pub heads: Vec<(usize, [Point; 2])>,
 }
 
-const SPEED: f64 = 5.0;
+/// Pulses on a streamline follow each other after this many seconds,
+pub const PULSE: f64 = 1.6;
+
+/// and at this distance where the field is at full strength, or next to
+/// nothing. Even the shortest has many points of the line, or it would flicker
+/// instead of move.
+const PULSE_LENGTH: [f64; 2] = [5.0, 1.5];
+
+/// How bright a streamline is when a pulse got there `since` ago, with 1 for the
+/// time between two. It rises softly at the front, and then fades slowly.
+pub fn pulse(since: f64) -> f32 {
+    const FRONT: f64 = 0.25;
+    const LEAST: f64 = 0.2;
+    let soft = |x: f64| x * x * (3.0 - 2.0 * x);
+    let since = since.rem_euclid(1.0);
+    let glow = if since < FRONT {
+        soft(since / FRONT)
+    } else {
+        1.0 - soft((since - FRONT) / (1.0 - FRONT))
+    };
+    (LEAST + (1.0 - LEAST) * glow) as f32
+}
 
 /// The arrows and streamlines of `f`. `before` has those that are in the picture
 /// now, and whether they stay. Such streamlines are preferred, so that a small
@@ -513,9 +534,15 @@ fn streamline(
     for i in 1..points.len() {
         let far = length(step(points[i], points[i - 1], -1.0));
         way[i] = way[i - 1] + far;
-        // Not slower than this, or pulses would pile up at a standstill.
-        let speed = SPEED * (strength[i] as f64).max(0.06);
-        clock[i] = clock[i - 1] + (far / speed) as f32;
+        let [strong, weak] = PULSE_LENGTH;
+        let apart = weak + (strong - weak) * strength[i] as f64;
+        clock[i] = clock[i - 1] + (far / apart) as f32;
+    }
+    // Around a loop goes a whole number of pulses, or there would be a seam.
+    let around = clock[points.len() - 1];
+    if closed && around > 0.0 {
+        let fit = around.round().max(1.0) / around;
+        clock.iter_mut().for_each(|c| *c *= fit);
     }
     // Open ends are soft, and short lines faint.
     let whole = way[points.len() - 1];
@@ -564,6 +591,43 @@ mod tests {
         Content {
             function: Expr::parse(f).unwrap(),
             typed: typed.map(|c| Expr::parse(c).unwrap()),
+        }
+    }
+
+    /// Pulses move: no point of a line changes a lot from one frame to the next,
+    /// or from one point to the next, also where a loop closes.
+    #[test]
+    fn pulses_are_smooth() {
+        let parts = [Part::new(Preset::Block.slice_box())];
+        let v = Vectors {
+            on: true,
+            inside: Some(Drawn::Streamlines),
+            ..Vectors::default()
+        };
+        for (name, text) in EXAMPLES {
+            let field = text.map(|t| Expr::parse(t).unwrap());
+            let f = |p: Point| field.each_ref().map(|e| e.eval(p, 0.0));
+            let lines = strokes(&v, &parts, Scale { max: 3.0 }, &HashMap::new(), f);
+            assert!(!lines.is_empty());
+            let (mut frame, mut next) = (0.0_f32, 0.0_f32);
+            for l in &lines {
+                for k in 0..200 {
+                    let beat = k as f64 / 60.0 / PULSE;
+                    let at = |c: f32, beat: f64| pulse(beat - c as f64);
+                    for (i, &c) in l.clock.iter().enumerate() {
+                        frame = frame.max((at(c, beat) - at(c, beat + 1.0 / 60.0 / PULSE)).abs());
+                        if i > 0 {
+                            next = next.max((at(c, beat) - at(l.clock[i - 1], beat)).abs());
+                        }
+                    }
+                    let (first, last) = (l.clock[0], l.clock[l.clock.len() - 1]);
+                    if l.points[0] == l.points[l.points.len() - 1] {
+                        assert!((at(first, beat) - at(last, beat)).abs() < 1e-3, "seam");
+                    }
+                }
+            }
+            println!("{name}: frame {frame:.3} next {next:.3}");
+            assert!(frame < 0.06 && next < 0.4, "{name}: {frame} {next}");
         }
     }
 
