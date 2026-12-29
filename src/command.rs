@@ -10,7 +10,7 @@ use crate::document::Document;
 use crate::expr::Expr;
 use crate::scene::{Op, Part};
 use crate::slicebox::{MIN_RADIUS, Preset, REACH, Solid};
-use crate::style::{Ink, PALETTES, Style};
+use crate::style::{Density, Ink, Measure, PALETTES, Style};
 use crate::vectors::{Drawn, Shown, Source};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -175,6 +175,15 @@ const INKS: [(&str, Ink); 4] = [
     ("White", Ink::White),
     ("Black", Ink::Black),
 ];
+const DENSITIES: [(&str, Density); 3] = [
+    ("Off", Density::Off),
+    ("Points", Density::Points),
+    ("Fog", Density::Fog),
+];
+const MEASURES: [(&str, Measure); 2] = [
+    ("Size of f", Measure::Size),
+    ("Square of f", Measure::Square),
+];
 const OPS: [(&str, Op); 3] = [
     ("Union", Op::Union),
     ("Intersect", Op::Intersect),
@@ -328,6 +337,21 @@ pub const SETTINGS: &[Setting<Document>] = list![Document;
         number(0.5, 5.0), (f32 style.width);
     "look.glow", "Glow", "Strength of the glow around bright lines",
         number(0.0, 3.0), (f32 style.glow);
+    "look.density", "Density",
+        "Fill the shapes with f: points, more where f is stronger, or fog, thicker there",
+        Kind::Choice(|| names(&DENSITIES)), (DENSITIES style.density);
+    "look.density_of", "By",
+        "How f counts: its size, or its square, which for a wave function is the probability",
+        Kind::Choice(|| names(&MEASURES)), (MEASURES style.measure);
+    "look.points", "Points", "How many points", Kind::Whole { min: 1000, max: 200_000 },
+        (with |d| Value::Number(d.style.points as f64), |d, v| {
+            d.style.points = v.number() as u32;
+            Ok(())
+        });
+    "look.point_size", "Point size", "Of points, or of the puffs of fog",
+        number(0.3, 5.0), (f32 style.point_size);
+    "look.point_opacity", "Density opacity", "Opacity of the points or the fog",
+        Kind::Share, (f32 style.point_opacity);
     "scene.range", "Color range", "The value at the ends of the palette",
         number(1e-9, 1e300),
         (with |d| Value::Number(d.range), |d, v| {

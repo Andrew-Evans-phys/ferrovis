@@ -9,12 +9,14 @@ use crate::draw::solid;
 use crate::palette::{self, Rgb};
 use crate::script::{Event, FUNCTIONS, GROUPS, METHODS, Runner, Trouble};
 
-pub const EXAMPLES: [(&str, &str); 6] = [
+pub const EXAMPLES: [(&str, &str); 8] = [
     ("Orbit", include_str!("examples/orbit.rhai")),
     ("Moving slice", include_str!("examples/slices.rhai")),
     ("Ring of balls", include_str!("examples/ring.rhai")),
     ("Tour of looks", include_str!("examples/looks.rhai")),
     ("Div and curl", include_str!("examples/calculus.rhai")),
+    ("All harmonics", include_str!("examples/harmonics.rhai")),
+    ("States of hydrogen", include_str!("examples/hydrogen.rhai")),
     ("More waves", include_str!("examples/waves.rhai")),
 ];
 
@@ -24,6 +26,8 @@ pub enum Next {
     New,
     Open(String),
     Example(usize),
+    /// The scene on screen, as a script.
+    Scene,
     /// Nothing: the app closes.
     Quit,
 }
@@ -50,6 +54,8 @@ pub struct Editor {
     /// What waits for an answer, because it would lose changes.
     pub asking: Option<Next>,
     pub focused: bool,
+    /// Ready to type from the next frame on.
+    pub focus: bool,
 }
 
 impl Editor {
@@ -63,6 +69,7 @@ impl Editor {
             trouble: None,
             asking: None,
             focused: false,
+            focus: false,
         }
     }
 
@@ -76,6 +83,11 @@ impl Editor {
         self.saved = text.clone();
         self.text = text;
         self.trouble = None;
+    }
+
+    /// Whether an example runs, or ran last.
+    pub fn ran_example(&self) -> bool {
+        EXAMPLES.iter().any(|e| e.1 == self.ran)
     }
 
     pub fn run(&mut self, text: String, library: Vec<String>) {
@@ -165,6 +177,9 @@ impl Editor {
                 .min_size(vec2(0.0, room.y - 4.0))
                 .layouter(&mut layout)
                 .show(ui);
+            if std::mem::take(&mut self.focus) {
+                output.response.request_focus();
+            }
             self.focused = output.response.has_focus();
             if output.response.changed() {
                 self.trouble = None;

@@ -10,6 +10,7 @@ use std::sync::Arc;
 use eframe::egui::{Color32, Vec2};
 
 use crate::camera::{Camera, dot, sub};
+use crate::density::{Dot, Plan};
 use crate::draw::{Canvas, Pen, color};
 use crate::fade::{self, Crowd};
 use crate::field::Scale;
@@ -18,7 +19,7 @@ use crate::palette;
 use crate::parallel;
 use crate::scene::{Part, Skin, skin};
 use crate::stage::StageMesh;
-use crate::style::{PALETTES, Style};
+use crate::style::{Density, Measure, PALETTES, Style};
 use crate::vectors::{Content, Drawn, PULSE, Place, Shown, Source, Vectors, pulse, strokes};
 
 /// Everything the picture depends on, except for the function itself: `edit`
@@ -36,6 +37,8 @@ pub struct View {
     pub strength: Scale,
     /// The clock of the pulses on streamlines.
     pub flow: f64,
+    /// Moments at which to measure what changes with time.
+    pub times: &'static [f64],
 }
 
 /// The function's colors and contours on a skin.
@@ -45,6 +48,8 @@ struct Paint {
 }
 
 type PaintKey = (Style, f64, Scale, u64, Shown, Source);
+/// What the places of points depend on, other than the shapes.
+type PlanKey = (Density, Measure, u32, f32, u64, &'static [f64]);
 type StrokesKey = (Vectors, f64, Scale, u64);
 type MeshKey = (Camera, Vec2, f32, f64);
 
@@ -53,6 +58,10 @@ type MeshKey = (Camera, Vec2, f32, f64);
 pub struct Picture {
     skin: Option<(Vec<Part>, Skin)>,
     paint: Option<(PaintKey, Paint)>,
+    /// Where points of the density may be.
+    plan: Option<(PlanKey, Option<Plan>)>,
+    /// The points, and when they are for.
+    dots: Option<(f64, Vec<Dot>)>,
     strokes: Option<StrokesKey>,
     /// The shapes have changed since the strokes were laid out.
     moved: bool,
@@ -81,6 +90,7 @@ impl Picture {
         if !matches!(&self.skin, Some((parts, _)) if *parts == view.parts) {
             self.skin = Some((view.parts.clone(), skin(&view.parts)));
             self.paint = None;
+            self.plan = None;
             self.moved = true;
         }
         let skin = &self.skin.as_ref().expect("made above").1;
@@ -115,6 +125,35 @@ impl Picture {
             self.mesh = None;
         }
         let paint = &self.paint.as_ref().expect("made above").1;
+
+        // Only of f itself.
+        let s = &view.style;
+        let density = if shown == Shown::Function {
+            s.density
+        } else {
+            Density::Off
+        };
+        let key = (
+            density,
+            s.measure,
+            s.points,
+            s.point_size,
+            view.edit,
+            view.times,
+        );
+        let f = |p: Point, t: f64| content.function.eval(p, t);
+        if !matches!(&self.plan, Some((k, _)) if *k == key) {
+            let style = Style { density, ..*s };
+            self.plan = Some((key, Plan::new(&view.parts, &style, view.times, f)));
+            self.dots = None;
+        }
+        let plan = &self.plan.as_ref().expect("made above").1;
+        if !matches!(&self.dots, Some((at, _)) if *at == t) {
+            let dots = plan.as_ref().map(|plan| plan.dots(|p| f(p, t)));
+            self.dots = Some((t, dots.unwrap_or_default()));
+            self.mesh = None;
+        }
+        let dots = &self.dots.as_ref().expect("made above").1;
 
         let key = (v, t, view.strength, view.edit);
         if self.moved || self.strokes != Some(key) {
@@ -162,7 +201,11 @@ impl Picture {
             view.camera.eye(),
             1.0 - self.clear,
         );
-        let through = 1.0 - (1.0 - self.clear) * view.style.surface;
+        let painted = 1.0 - self.clear;
+        let through = 1.0 - painted * view.style.surface;
+        if let Some(plan) = plan {
+            draw_dots(&mut canvas, dots, plan.radius, view, painted, through);
+        }
         draw_strokes(&mut canvas, &self.crowd, view, through, self.flowing);
         let mesh = Arc::new(canvas.finish());
         self.mesh = Some((key, Arc::clone(&mesh)));
@@ -264,6 +307,26 @@ fn draw(
     for l in outline(skin, eye) {
         canvas.line(&l, pen);
     }
+}
+
+/// `painted` and `through` are as for the rest.
+fn draw_dots(
+    canvas: &mut Canvas,
+    dots: &[Dot],
+    radius: f64,
+    view: &View,
+    painted: f32,
+    through: f32,
+) {
+    let fog = view.style.density == Density::Fog;
+    // Many puffs lie behind each other.
+    let most = painted * view.style.point_opacity * if fog { 0.1 } else { 1.0 };
+    let dots = dots.iter().map(|d| {
+        let c = view.style.color(view.scale.level(d.value));
+        let alpha = d.alpha * most;
+        (d.at, c, [alpha, alpha * through])
+    });
+    canvas.dots(dots, radius, fog);
 }
 
 /// Less of a color, but never nothing of one that was there: that would mean

@@ -4,7 +4,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::command::{REPEATED, SETTINGS, SHAPE, Value};
+use crate::command::{REPEATED, SETTINGS, SHAPE, Setting, Value};
 use crate::document::Document;
 use crate::script;
 use crate::slicebox::Solid;
@@ -84,30 +84,93 @@ pub fn show(v: &Value) -> String {
 pub fn write(doc: &Document) -> String {
     let mut out = String::from("// A Ferrovis scene\nclear();\n");
     for (i, part) in doc.parts.iter().enumerate() {
-        let kind = match part.shape.solid {
-            Solid::Box => "Block",
-            Solid::Cylinder => "Cylinder",
-            Solid::Sphere => "Sphere",
-        };
         let n = i + 1;
-        out += &format!("\nlet s{n} = add(\"{kind}\");\n");
+        out += &format!("\nlet s{n} = add(\"{}\");\n", kind(part.shape.solid));
         for s in SHAPE.iter().filter(|s| !REPEATED.contains(&s.name)) {
             out += &format!("s{n}.{} = {};\n", s.name, show(&(s.get)(part)));
         }
     }
     let mut group = "";
-    for s in SETTINGS {
-        // Measured again when it is opened.
-        let measured = s.name == "scene.range" && doc.auto_range;
-        if REPEATED.contains(&s.name) || measured {
-            continue;
-        }
+    for s in settings(doc) {
         let first = s.name.split('.').next().unwrap_or("");
         if first != group {
             out.push('\n');
             group = first;
         }
         out += &format!("{} = {};\n", s.name, show(&(s.get)(doc)));
+    }
+    out
+}
+
+/// What there is to write down of a scene, besides its shapes.
+fn settings(doc: &Document) -> impl Iterator<Item = &'static Setting<Document>> {
+    // The range is measured again when it is opened.
+    let measured = doc.auto_range;
+    (SETTINGS.iter())
+        .filter(move |s| !REPEATED.contains(&s.name) && !(measured && s.name == "scene.range"))
+}
+
+fn kind(solid: Solid) -> &'static str {
+    match solid {
+        Solid::Box => "Block",
+        Solid::Cylinder => "Cylinder",
+        Solid::Sphere => "Sphere",
+    }
+}
+
+/// The headings in a script made from a scene, each with the settings that it
+/// starts at. The first of them that is there gets it.
+const HEADINGS: [(&str, &[&str]); 11] = [
+    ("Function f(x, y, z, t)", &["scene.f"]),
+    ("Vector field F", &["vectors.x"]),
+    ("Vector field: what is shown", &["vectors.on"]),
+    ("Vector field: arrows and streamlines", &["vectors.flow"]),
+    ("Surface colors", &["look.palette"]),
+    ("Contours, edges and glow", &["look.contours"]),
+    ("Density: points or fog", &["look.density"]),
+    ("Color range", &["scene.range", "scene.auto_range"]),
+    ("Time", &["scene.time"]),
+    ("Handles, and the shape that has them", &["scene.handles"]),
+    ("Camera", &["camera.yaw"]),
+];
+
+/// The scene as a script to go on with. It is made to be read: with headings, and
+/// with rounded numbers.
+pub fn as_script(doc: &Document) -> String {
+    let show = |v: Value| {
+        show(&match v {
+            Value::Number(x) => Value::Number(format!("{x:.4e}").parse().unwrap_or(x)),
+            v => v,
+        })
+    };
+    let heading = |text: &str| format!("\n// ---- {text} ----\n");
+    let mut out = String::from("// The scene as it was, to go on from here.\n");
+    out += &heading("Shapes");
+    out += "clear();\n";
+    for (i, part) in doc.parts.iter().enumerate() {
+        let n = i + 1;
+        out += &format!("\nlet s{n} = add(\"{}\");\n", kind(part.shape.solid));
+        // What is round has one radius instead of two or three sizes.
+        let doubled: &[&str] = match part.shape.solid {
+            Solid::Box => &["radius", "height"],
+            Solid::Cylinder => &["size_x", "size_y", "size_z"],
+            Solid::Sphere => &["size_x", "size_y", "size_z", "height"],
+        };
+        for s in SHAPE
+            .iter()
+            .filter(|s| s.name != "kind" && !doubled.contains(&s.name))
+        {
+            out += &format!("s{n}.{} = {};\n", s.name, show((s.get)(part)));
+        }
+    }
+    let mut last = "";
+    for s in settings(doc) {
+        let found = HEADINGS.iter().find(|h| h.1.contains(&s.name));
+        if let Some((text, _)) = found.filter(|h| h.0 != last) {
+            out += &heading(text);
+            last = text;
+        }
+        out += &format!("{} = {};\n", s.name, show((s.get)(doc)));
     }
     out
 }
@@ -119,6 +182,27 @@ pub fn read(text: &str) -> Result<Document, String> {
         None => e.text,
     })
 }
+
+/// Scenes to pick from, under what they are about.
+#[rustfmt::skip]
+pub const EXAMPLES: [(&str, &[(&str, &str)]); 2] = [
+    ("Wave functions", &[
+        ("Hydrogen 3d", include_str!("examples/scenes/hydrogen_3d.rhai")),
+        ("Hydrogen 4f", include_str!("examples/scenes/hydrogen_4f.rhai")),
+        ("Hydrogen 3s, cut open", include_str!("examples/scenes/hydrogen_cut.rhai")),
+        ("Between 1s and 2p", include_str!("examples/scenes/transition.rhai")),
+        ("Molecular bond", include_str!("examples/scenes/bond.rhai")),
+        ("Particle in a box", include_str!("examples/scenes/box.rhai")),
+        ("Wave packet", include_str!("examples/scenes/packet.rhai")),
+        ("Two slits", include_str!("examples/scenes/slits.rhai")),
+    ]),
+    ("Spherical harmonics", &[
+        ("On a sphere", include_str!("examples/scenes/harmonic.rhai")),
+        ("As lobes", include_str!("examples/scenes/lobes.rhai")),
+        ("Ringing sphere", include_str!("examples/scenes/drum.rhai")),
+        ("Multipole", include_str!("examples/scenes/multipole.rhai")),
+    ]),
+];
 
 /// Your scripts are in a folder of their own beside the scenes.
 pub fn scripts(folder: &Path) -> PathBuf {
@@ -144,7 +228,7 @@ pub mod tests {
     use crate::camera::Camera;
     use crate::scene::{Op, Part};
     use crate::slicebox::SliceBox;
-    use crate::style::{Ink, Style};
+    use crate::style::{Density, Ink, Measure, Style};
     use crate::vectors::{Drawn, Shown, Source, Vectors};
 
     /// A scene in which everything is different from a new one. All fields are
@@ -186,6 +270,11 @@ pub mod tests {
                 width: 3.1,
                 count: 7,
                 glow: 2.2,
+                density: Density::Fog,
+                measure: Measure::Square,
+                points: 12_345,
+                point_size: 1.7,
+                point_opacity: 0.35,
             },
             vectors: Vectors {
                 on: true,

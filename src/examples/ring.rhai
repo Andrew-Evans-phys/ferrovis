@@ -1,5 +1,6 @@
 // A ring of balls that melt together.
 let count = 6;
+new_scene();
 clear();
 let balls = [];
 for i in 0..count {

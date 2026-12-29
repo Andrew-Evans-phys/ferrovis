@@ -1,5 +1,6 @@
 // Every look in turn, while the camera goes around once.
-let looks = ["River", "Curvature", "Solid", "Wire", "Cloud"];
+new_scene();
+let looks = ["River", "Curvature", "Solid", "Wire", "Cloud", "Density"];
 let start = camera.yaw;
 
 animate(10, |k| {

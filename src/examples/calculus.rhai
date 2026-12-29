@@ -1,7 +1,6 @@
 // The divergence and the curl of one field.
 // It flows out of some places, into others, and turns.
-clear();
-add("Block");
+new_scene();
 vectors.x = "sin(x) - y/3";
 vectors.y = "sin(y) + x/3";
 vectors.z = "cos(x)";

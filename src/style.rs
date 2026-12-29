@@ -121,6 +121,34 @@ impl Ink {
     }
 }
 
+/// How f fills the shapes, if it does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Density {
+    Off,
+    /// Points, more of them where f is stronger.
+    Points,
+    /// Evenly spread, more opaque where f is stronger.
+    Fog,
+}
+
+/// What counts as the strength of f.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Measure {
+    Size,
+    /// For wave functions, whose square is the probability.
+    Square,
+}
+
+impl Measure {
+    pub fn of(self, v: f64) -> f64 {
+        let w = match self {
+            Measure::Size => v.abs(),
+            Measure::Square => v * v,
+        };
+        if w.is_finite() { w } else { 0.0 }
+    }
+}
+
 /// Opacities run from 0 to 1.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Style {
@@ -143,6 +171,13 @@ pub struct Style {
     pub count: u32,
     /// Strength of the bloom; 1 is ferrodesic's.
     pub glow: f32,
+    pub density: Density,
+    pub measure: Measure,
+    /// How many points, on average over time.
+    pub points: u32,
+    /// Their size, 1 being the usual one.
+    pub point_size: f32,
+    pub point_opacity: f32,
 }
 
 impl Style {
@@ -161,6 +196,11 @@ impl Style {
         width: 1.8,
         count: 3,
         glow: 1.0,
+        density: Density::Off,
+        measure: Measure::Size,
+        points: 40_000,
+        point_size: 1.0,
+        point_opacity: 0.8,
     };
 
     /// Its Curvature tab: strong wash, a few pale contours.
@@ -220,12 +260,26 @@ impl Style {
         ..Style::RIVER
     };
 
-    pub const PRESETS: [(&str, Style); 5] = [
+    /// Only points, dense where the function is strong.
+    pub const DENSITY: Style = Style {
+        palette: 8,
+        surface: 0.0,
+        contours: 0.0,
+        hidden: 0.0,
+        inner: 0.0,
+        edges: 0.25,
+        glow: 0.5,
+        density: Density::Points,
+        ..Style::RIVER
+    };
+
+    pub const PRESETS: [(&str, Style); 6] = [
         ("River", Style::RIVER),
         ("Curvature", Style::CURVATURE),
         ("Solid", Style::SOLID),
         ("Wire", Style::WIRE),
         ("Cloud", Style::CLOUD),
+        ("Density", Style::DENSITY),
     ];
 
     pub fn color(&self, level: f64) -> Rgb {

@@ -39,6 +39,52 @@ fn fs_scene(input: SceneOut) -> @location(0) vec4<f32> {
     return input.color;
 }
 
+// ---- Dots -----------------------------------------------------------------
+
+struct Dot {
+    @location(0) pos: vec3<f32>,
+    @location(1) radius: vec2<f32>,
+    @location(2) rim: f32,
+    // In view, and behind a wash.
+    @location(3) alpha: vec2<f32>,
+    @location(4) color: vec4<f32>,
+};
+
+struct DotOut {
+    @builtin(position) pos: vec4<f32>,
+    // -1..1 across the dot.
+    @location(0) at: vec2<f32>,
+    @location(1) @interpolate(flat) color: vec4<f32>,
+    @location(2) @interpolate(flat) rim: f32,
+};
+
+fn dot_corner(i: u32, d: Dot, alpha: f32) -> DotOut {
+    // The corners of two triangles: 0 1 2, 2 1 3.
+    let k = select(i, array<u32, 3>(2u, 1u, 3u)[i % 3u], i >= 3u);
+    let at = vec2<f32>(f32(k & 1u), f32(k >> 1u)) * 2.0 - 1.0;
+    var out: DotOut;
+    out.pos = vec4<f32>(d.pos.xy + at * d.radius, d.pos.z, 1.0);
+    out.at = at;
+    out.color = vec4<f32>(d.color.rgb * alpha, alpha);
+    out.rim = d.rim;
+    return out;
+}
+
+@vertex
+fn vs_dot_seen(@builtin(vertex_index) i: u32, d: Dot) -> DotOut {
+    return dot_corner(i, d, d.alpha.x);
+}
+
+@vertex
+fn vs_dot_hidden(@builtin(vertex_index) i: u32, d: Dot) -> DotOut {
+    return dot_corner(i, d, d.alpha.y);
+}
+
+@fragment
+fn fs_dot(input: DotOut) -> @location(0) vec4<f32> {
+    return input.color * (1.0 - smoothstep(1.0 - input.rim, 1.0, length(input.at)));
+}
+
 // ---- Full-screen passes ---------------------------------------------------
 
 struct Full {

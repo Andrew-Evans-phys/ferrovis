@@ -10,7 +10,7 @@ use eframe::egui::{Color32, Vec2, vec2};
 use crate::camera::{NEAR, Projector};
 use crate::mesh::{Mesh, Point, cut_line};
 use crate::palette::Rgb;
-use crate::stage::StageMesh;
+use crate::stage::{StageDot, StageMesh};
 
 pub fn color(c: Rgb, alpha: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(c.0, c.1, c.2, (alpha.clamp(0.0, 1.0) * 255.0) as u8)
@@ -86,6 +86,53 @@ impl Canvas {
                 self.out.wash_triangle([a, b, c]);
             }
         }
+    }
+
+    /// Round points of the same `radius` in space, each with its color and its
+    /// opacity in view and behind a surface. `soft` ones fade toward their rim.
+    pub fn dots(
+        &mut self,
+        dots: impl Iterator<Item = (Point, Rgb, [f32; 2])>,
+        radius: f64,
+        soft: bool,
+    ) {
+        let pixel = f64::from(1.0 / self.pixels_per_point);
+        let mut all: Vec<(f32, StageDot)> = Vec::new();
+        for (p, c, alpha) in dots {
+            if self.pr.clearance(p) <= 0.0 {
+                continue;
+            }
+            let (at, w) = self.place(p);
+            let r = radius * self.pr.points_per_unit(w);
+            // Never smaller than a pixel, but fainter instead.
+            let shown = r.max(0.7 * pixel);
+            let faint = (r / shown).powi(2) as f32;
+            let wide = (shown + 0.5 * pixel) as f32;
+            let margin = self.size + Vec2::splat(wide);
+            if at.x < -wide || at.y < -wide || at.x > margin.x || at.y > margin.y {
+                continue;
+            }
+            let depth = (NEAR / w) as f32;
+            let dot = StageDot {
+                at: [
+                    at.x / self.size.x * 2.0 - 1.0,
+                    1.0 - at.y / self.size.y * 2.0,
+                    depth,
+                ],
+                radius: [2.0 * wide / self.size.x, 2.0 * wide / self.size.y],
+                rim: if soft {
+                    1.0
+                } else {
+                    (pixel as f32 / wide).min(1.0)
+                },
+                alpha: alpha.map(|a| a * faint),
+                color: solid(c),
+            };
+            all.push((depth, dot));
+        }
+        // The far ones first, so that near ones cover them.
+        all.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        all.iter().for_each(|(_, dot)| self.out.dot(dot));
     }
 
     /// A line at constant width on screen, cut where it passes behind the
