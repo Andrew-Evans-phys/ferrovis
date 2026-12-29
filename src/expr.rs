@@ -540,14 +540,14 @@ mod tests {
         for deep in ["(", "-", "x^", "sin(", "x+(", "2^-"] {
             assert!(Expr::parse(&(deep.repeat(100_000) + "x")).is_err());
         }
-        let nested = |n: usize| "x+(".repeat(n) + "x" + &")".repeat(n);
+        let nested = |n: usize| "x+(".repeat(n) + "x" + ")".repeat(n).as_str();
         for n in 0..100 {
             if let Ok(f) = Expr::parse(&nested(n)) {
                 assert!((f.eval(P, T) - P[0] * (n + 1) as f64).abs() < 1e-9);
             }
         }
         // Length alone is fine.
-        same(&("x".to_owned() + &"+x".repeat(5000)), {
+        same(&("x".to_owned() + "+x".repeat(5000).as_str()), {
             (0..5001).fold(0.0, |s, _| s + P[0])
         });
         // Undefined values come out as not finite, which the block leaves blank.

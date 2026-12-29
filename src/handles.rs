@@ -2,7 +2,7 @@
 //! and a ring to turn it.
 
 use crate::camera::{Camera, cross, normalize};
-use crate::draw::solid;
+use crate::draw::{color, overlay, solid};
 use crate::palette;
 use crate::slicebox::{Handle, SliceBox};
 use eframe::egui;
@@ -17,7 +17,7 @@ pub fn spots(camera: &Camera, b: &SliceBox, rect: egui::Rect) -> Vec<(Handle, eg
         .into_iter()
         .filter_map(|(h, p)| {
             pr.project(p)
-                .map(|(s, _)| (h, rect.min + egui::vec2(s[0] as f32, s[1] as f32)))
+                .map(|s| (h, rect.min + egui::vec2(s[0] as f32, s[1] as f32)))
         })
         .collect()
 }
@@ -36,10 +36,7 @@ pub fn at(camera: &Camera, b: &SliceBox, p: egui::Pos2, rect: egui::Rect) -> Opt
 pub fn drag(camera: &Camera, b: &mut SliceBox, h: Handle, d: egui::Vec2, rect: egui::Rect) {
     let size = [rect.width() as f64, rect.height() as f64];
     let pr = camera.projector(size);
-    let screen = |p: [f64; 3]| {
-        pr.project(p)
-            .map(|(s, _)| egui::vec2(s[0] as f32, s[1] as f32))
-    };
+    let screen = |p: [f64; 3]| pr.project(p).map(|s| egui::vec2(s[0] as f32, s[1] as f32));
     match h {
         Handle::Face { axis, sign } => {
             // How far the pointer moved along the face's outward direction
@@ -68,6 +65,17 @@ pub fn drag(camera: &Camera, b: &mut SliceBox, h: Handle, d: egui::Vec2, rect: e
         Handle::Turn => {
             b.rotate(d.x as f64 * 0.009, d.y as f64 * 0.009);
         }
+    }
+}
+
+/// Draws faint lines around the shape being changed, which show where it is
+/// also when most of it is cut away.
+pub fn guide(camera: &Camera, b: &SliceBox, painter: &egui::Painter, rect: egui::Rect) {
+    let pr = camera.projector([rect.width() as f64, rect.height() as f64]);
+    let stroke = egui::Stroke::new(1.0, color(palette::SKY, 0.35));
+    for line in b.guides().iter().flat_map(|l| overlay(&pr, l)) {
+        let points = line.into_iter().map(|v| rect.min + v).collect();
+        painter.add(egui::Shape::line(points, stroke));
     }
 }
 

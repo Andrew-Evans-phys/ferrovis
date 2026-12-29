@@ -1,31 +1,62 @@
-//! Draws any function f(x, y, z, t) you type on a box, cylinder or sphere that
-//! you can stretch, move and turn. Built on ferrodesic's slicing block.
+//! Draws any function f(x, y, z, t) you type on boxes, cylinders and spheres
+//! that you can stretch, move, turn and combine. Built on ferrodesic's slicing
+//! block.
 //!
 //! Drag: orbit. Right-drag or Shift-drag: pan. Scroll: zoom. Double-click:
-//! reset the camera. Drag a handle to stretch, move or turn the box.
+//! reset the camera. Click a shape to select it, and drag its handles to
+//! stretch, move or turn it.
 
 mod block;
 mod camera;
-mod contour;
+mod change;
+mod command;
+mod document;
 mod draw;
+mod dual;
+mod editor;
 mod expr;
+mod fade;
 mod field;
+mod files;
 mod handles;
+mod mesh;
 mod palette;
+mod panel;
+mod parallel;
+mod scene;
+mod script;
 mod slicebox;
 mod stage;
+mod style;
 mod surface;
+mod terminal;
+mod vectors;
 
+use eframe::egui::{self, Key, KeyboardShortcut, Modifiers, PointerButton, Rect, Sense};
+
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
-use eframe::egui::{self, PointerButton, Rect, Sense};
-
-use block::{Look, block_shapes};
-use camera::Camera;
+use block::{Picture, View};
+use command::Action;
+use document::{Document, History};
+use editor::{Editor, Next, Wish};
 use expr::Expr;
 use field::{EXAMPLES, Scale};
-use slicebox::{Handle, Preset, REACH, SliceBox};
-use stage::{StageCallback, StageMesh, StageRenderer};
+use scene::Field;
+use script::{Runner, Shared};
+use slicebox::{Handle, REACH};
+use stage::{StageCallback, StageRenderer};
+use terminal::{Ask, Terminal, Tone};
+use vectors::{Content, Drawn, Shown, Source, Vectors};
+
+const UNDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
+const REDO: KeyboardShortcut =
+    KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z);
+pub const RUN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Enter);
+const TERMINAL: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::J);
+const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
 
 fn main() -> eframe::Result {
     // `cargo run -- "sin(x*y)"` starts with that function.
@@ -34,7 +65,7 @@ fn main() -> eframe::Result {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
             .with_title("Ferrovis")
-            .with_inner_size([1100.0, 720.0]),
+            .with_inner_size([1340.0, 860.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -48,6 +79,8 @@ fn main() -> eframe::Result {
             let stage = StageRenderer::new(&gpu.device, gpu.target_format);
             gpu.renderer.write().callback_resources.insert(stage);
             let mut app = App::default();
+            let ctx = cc.egui_ctx.clone();
+            app.shared.wake_with(move || ctx.request_repaint());
             if !typed.is_empty() {
                 app.text = typed;
                 app.text_changed();
@@ -57,188 +90,891 @@ fn main() -> eframe::Result {
     )
 }
 
-/// Everything the picture depends on. While it stays the same, last frame's
-/// mesh is reused.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct View {
-    camera: Camera,
-    slice: SliceBox,
-    look: Look,
-    t: f64,
-    scale: Scale,
-    /// Goes up whenever `App::function` changes.
-    edit: u64,
+/// What is shown under the picture.
+#[derive(Clone, Copy, PartialEq)]
+enum Tool {
+    Terminal,
+    Script,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum File {
+    Scene,
+    Script,
 }
 
 struct App {
+    doc: Document,
+    /// What scripts see of `doc`, and what they and we last agreed on.
+    shared: Arc<Shared>,
+    base: Document,
+    terminal: Terminal,
+    editor: Editor,
+    tool: Option<Tool>,
+    /// Close without asking.
+    quit: bool,
+    /// Whether a script was running in the last frame.
+    was_running: bool,
+    history: History,
     /// What is in the text field, which may not be a function (yet).
     text: String,
     /// What is wrong with `text`. The last function that worked stays drawn.
     error: Option<String>,
-    function: Expr,
-    view: View,
-    /// Measure the colour range when the function changes, or leave it alone.
-    auto_range: bool,
-    playing: bool,
-    bloom: bool,
+    /// The same for the components of the vector field.
+    vector_text: [String; 3],
+    vector_errors: [Option<String>; 3],
+
+    /// The functions that are drawn, and what of the document they and the
+    /// ranges were made from.
+    content: Content,
+    made_from: Option<MadeFrom>,
+    /// Counts the changes of the functions.
+    edit: u64,
+    /// The range of the vector field's strength.
+    strength: Scale,
+    /// The clock of the pulses on streamlines.
+    flow: f64,
+
+    /// Where scenes are saved.
+    folder: Option<PathBuf>,
+    /// The name of the scene, once it has been saved or opened.
+    name: Option<String>,
+    /// What is being saved, and the name being typed for it.
+    saving: Option<(File, String)>,
+    /// Something to tell, and for how many seconds more.
+    note: Option<(String, f64)>,
+
     grab: Option<Handle>,
-    cache: Option<(View, Rect, f32, Arc<StageMesh>)>,
+    picture: Picture,
+}
+
+/// The functions, and what decides which range to measure.
+#[derive(PartialEq)]
+struct MadeFrom {
+    text: [String; 4],
+    shown: (bool, Source, Shown),
+    auto: bool,
 }
 
 impl Default for App {
     fn default() -> Self {
-        let text = EXAMPLES[0].1;
-        let function = Expr::parse(text).expect("the examples parse");
-        App {
-            text: text.into(),
+        let doc = Document::default();
+        let parse = |text: &String| Expr::parse(text).expect("the examples parse");
+        let mut app = App {
+            text: doc.f.clone(),
             error: None,
-            view: View {
-                camera: Camera::default(),
-                slice: SliceBox::default(),
-                look: Look::River,
-                t: 0.0,
-                scale: measure(&function),
-                edit: 0,
+            vector_text: doc.field.clone(),
+            vector_errors: [const { None }; 3],
+            content: Content {
+                function: parse(&doc.f),
+                typed: doc.field.each_ref().map(parse),
             },
-            function,
-            auto_range: true,
-            playing: false,
-            bloom: true,
+            made_from: None,
+            edit: 0,
+            strength: Scale { max: 1.0 },
+            flow: 0.0,
+            folder: files::folder(),
+            name: None,
+            saving: None,
+            note: None,
             grab: None,
-            cache: None,
-        }
+            picture: Picture::default(),
+            history: History::new(doc.clone()),
+            terminal: Terminal::new(Runner::new(Shared::new(doc.clone()), true)),
+            shared: Shared::new(doc.clone()),
+            base: doc.clone(),
+            editor: Editor::new(Runner::new(Shared::new(doc.clone()), false)),
+            tool: None,
+            quit: false,
+            was_running: false,
+            doc,
+        };
+        app.refresh();
+        app.history = History::new(app.doc.clone());
+        app.base = app.doc.clone();
+        app.shared = Shared::new(app.doc.clone());
+        app.terminal = Terminal::new(Runner::new(app.shared.clone(), true));
+        app.editor = Editor::new(Runner::new(app.shared.clone(), false));
+        app
     }
 }
 
-/// The colour range of `f`. A function of time is sampled at a few uneven
-/// moments, because at t = 0 alone something like x·sin(t) is zero everywhere.
-fn measure(f: &Expr) -> Scale {
-    let times: &[f64] = if f.uses_time() {
+/// A window in the middle that asks something.
+fn dialog(title: &str) -> egui::Window<'_> {
+    egui::Window::new(title)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+}
+
+/// The color range of what the surface shows.
+fn measure(c: &Content, v: &Vectors) -> Scale {
+    // With nothing shown, it is f that was, or will be next.
+    let on = v.on && v.shown != Shown::Nothing;
+    let v = &Vectors { on, ..*v };
+    Scale::measure(&|p, t| c.scalar(v, p, t), REACH, moments(c, v))
+}
+
+/// The range of the vector field's strength, near the origin: many fields
+/// grow or fade a lot farther out.
+fn strength(c: &Content, v: &Vectors) -> Scale {
+    let shown = Shown::Strength;
+    let v = Vectors {
+        on: true,
+        shown,
+        ..*v
+    };
+    Scale::measure(&|p, t| c.scalar(&v, p, t), 5.0, moments(c, &v))
+}
+
+/// When to measure. A function of time is sampled at a few uneven moments,
+/// because at t = 0 alone something like x·sin(t) is zero everywhere.
+fn moments(c: &Content, v: &Vectors) -> &'static [f64] {
+    if c.uses_time(v) {
         &[0.0, 0.7, 1.6, 2.9, 4.4]
     } else {
         &[0.0]
-    };
-    Scale::measure(&|p, t| f.eval(p, t), REACH, times)
+    }
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        egui::Panel::top("controls").show(ui, |ui| self.controls(ui));
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
-            .show(ui, |ui| self.stage(ui));
+        self.show(ui);
     }
 }
 
 impl App {
-    /// Reads the text field again after an edit.
-    fn text_changed(&mut self) {
-        match Expr::parse(&self.text) {
-            Ok(f) => {
-                self.function = f;
-                self.error = None;
-                self.view.edit += 1;
-                if self.auto_range {
-                    self.view.scale = measure(&self.function);
+    fn show(&mut self, ui: &mut egui::Ui) {
+        self.hear_scripts(ui);
+        self.shortcuts(ui);
+        egui::Panel::top("controls").show(ui, |ui| self.controls(ui));
+        egui::Panel::right("shapes")
+            .resizable(false)
+            .exact_size(276.0)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.add_space(6.0);
+                    panel::shapes(ui, &mut self.doc);
+                    ui.separator();
+                    panel::vectors(ui, &mut self.doc, self.strength.max);
+                    ui.separator();
+                    panel::appearance(ui, &mut self.doc);
+                    ui.add_space(8.0);
+                });
+            });
+        if let Some(tool) = self.tool {
+            egui::Panel::bottom("tools")
+                .resizable(true)
+                .default_size(230.0)
+                .size_range(90.0..=600.0)
+                .show(ui, |ui| match tool {
+                    Tool::Terminal => self.terminal(ui),
+                    Tool::Script => self.script(ui),
+                });
+        }
+        self.editor.focused &= self.tool == Some(Tool::Script);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
+            .show(ui, |ui| self.stage(ui));
+        self.save_window(ui.ctx());
+        self.closing(ui.ctx());
+        // A drag or some typing is one step, once it is over. So is a script.
+        let busy = ui.input(|i| i.pointer.any_down()) || ui.ctx().egui_wants_keyboard_input();
+        if !busy && !self.running() {
+            self.settle();
+        }
+        self.sync();
+        self.shared.frame_drawn();
+    }
+
+    fn running(&self) -> bool {
+        self.terminal.runner.running() || self.editor.runner.running()
+    }
+
+    /// Makes a step of what you did, and tells the commands for it.
+    fn settle(&mut self) {
+        let Some(before) = self.history.settle(&self.doc) else {
+            return;
+        };
+        let all = change::describe(before, &self.doc);
+        const MOST: usize = 12;
+        for command in all.iter().take(MOST) {
+            self.terminal.say(Tone::Quiet, &terminal::readable(command));
+        }
+        if all.len() > MOST {
+            let more = format!("// and {} more", all.len() - MOST);
+            self.terminal.say(Tone::Quiet, &more);
+        }
+    }
+
+    /// Brings together what you and scripts have changed.
+    fn sync(&mut self) {
+        let (f, field) = (self.doc.f.clone(), self.doc.field.clone());
+        let chosen = |d: &Document| d.parts.get(d.selected).map(|p| p.id);
+        let shape = chosen(&self.doc);
+        self.shared.exchange(&mut self.base, &mut self.doc);
+        // Leaves alone what you are typing, unless it is out of date.
+        if self.doc.f != f {
+            self.text = self.doc.f.clone();
+            self.error = None;
+        }
+        for (k, old) in field.iter().enumerate() {
+            if self.doc.field[k] != *old {
+                self.vector_text[k] = self.doc.field[k].clone();
+                self.vector_errors[k] = None;
+            }
+        }
+        if chosen(&self.doc) != shape {
+            self.grab = None;
+        }
+        self.refresh();
+    }
+
+    fn hear_scripts(&mut self, ui: &egui::Ui) {
+        // First hear that it is done, then get what it did.
+        for event in self.terminal.runner.events() {
+            self.terminal.hear(&event);
+        }
+        for event in self.editor.runner.events() {
+            self.terminal.hear(&event);
+            self.editor.hear(&event);
+        }
+        self.sync();
+        let running = self.running();
+        if self.was_running && !running {
+            // The commands for this were in the script.
+            self.history.settle(&self.doc);
+        }
+        self.was_running = running;
+        if running {
+            // Also if it only prints.
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    /// Stops scripts and keeps what they have done. Returns whether any ran.
+    fn halt(&mut self) -> bool {
+        let stopped = self.terminal.runner.stop() | self.editor.runner.stop();
+        self.sync();
+        if stopped {
+            self.history.settle(&self.doc);
+        }
+        self.was_running = false;
+        stopped
+    }
+
+    fn terminal(&mut self, ui: &mut egui::Ui) {
+        let folder = self.folder.as_deref();
+        if let Some(line) = self.terminal.show(ui, &self.doc, folder) {
+            self.obey(&line);
+        }
+    }
+
+    /// Does what a line in the terminal asks for.
+    fn obey(&mut self, line: &str) {
+        let ask = match terminal::understand(line) {
+            Ok(ask) => ask,
+            Err(e) => return self.terminal.say(Tone::Trouble, &e),
+        };
+        let done = match ask {
+            Ask::Script(text) => {
+                let library = self.before_running();
+                self.terminal.runner.run(text, library);
+                Ok(String::new())
+            }
+            Ask::Help(about) => Ok(terminal::help(&about)),
+            Ask::Show(what) => terminal::settings(&what, &self.doc),
+            Ask::Undo if self.undo() => Ok(String::new()),
+            Ask::Undo => Err("There is nothing to undo".into()),
+            Ask::Redo if self.redo() => Ok(String::new()),
+            Ask::Redo => Err("There is nothing to redo".into()),
+            Ask::New => {
+                self.new_scene();
+                Ok(String::new())
+            }
+            Ask::Open(name) => self.open(&name).map(|_| format!("Opened {name}")),
+            Ask::Save(name) => self.save_from_terminal(name),
+            Ask::Stop if self.halt() => Ok("Stopped".into()),
+            Ask::Stop => Err("Nothing is running".into()),
+            Ask::Files => Ok(self.list_files()),
+            Ask::Clear => {
+                self.terminal.clear();
+                Ok(String::new())
+            }
+            Ask::Edit(name) => {
+                self.tool = Some(Tool::Script);
+                if !name.is_empty() {
+                    self.ask_or_do(Next::Open(name));
+                }
+                Ok(String::new())
+            }
+            Ask::Run(name) if name.is_empty() => {
+                self.run_script(self.editor.text.clone());
+                Ok(String::new())
+            }
+            Ask::Run(name) => (self.script_folder())
+                .and_then(|f| files::load(&f, &name))
+                .map(|text| self.run_script(text))
+                .map(|_| String::new()),
+        };
+        match done {
+            Ok(text) => self.terminal.say(Tone::Plain, &text),
+            Err(e) => self.terminal.say(Tone::Trouble, &e),
+        }
+    }
+
+    /// Before a script changes things, what you did becomes a step. Gives the
+    /// functions it can use.
+    fn before_running(&mut self) -> Vec<String> {
+        if !self.running() {
+            self.settle();
+        }
+        self.sync();
+        self.was_running = true;
+        files::library(self.folder.as_deref())
+    }
+
+    fn run_script(&mut self, text: String) {
+        self.editor.runner.stop();
+        let library = self.before_running();
+        self.editor.run(text, library);
+    }
+
+    fn script_folder(&self) -> Result<PathBuf, String> {
+        let folder = self.folder.as_deref();
+        folder
+            .map(files::scripts)
+            .ok_or_else(|| "There is no home folder".into())
+    }
+
+    fn script(&mut self, ui: &mut egui::Ui) {
+        let folder = self.folder.clone();
+        let scripts = || files::list_scripts(folder.as_deref());
+        match self.editor.show(ui, scripts) {
+            Some(Wish::Run) => self.run_script(self.editor.text.clone()),
+            Some(Wish::Stop) => {
+                self.halt();
+            }
+            Some(Wish::Save) => self.save_script(),
+            Some(Wish::SaveAs) => self.saving = Some((File::Script, String::new())),
+            Some(Wish::Next(next)) => self.ask_or_do(next),
+            None => {}
+        }
+    }
+
+    fn save_script(&mut self) {
+        match self.editor.name.clone() {
+            Some(name) => self.save_as(File::Script, &name),
+            None => self.saving = Some((File::Script, String::new())),
+        }
+    }
+
+    /// Asks first if your script has changes that would be lost.
+    fn ask_or_do(&mut self, next: Next) {
+        if self.editor.modified() {
+            self.editor.asking = Some(next);
+        } else {
+            self.go_on(next);
+        }
+    }
+
+    fn go_on(&mut self, next: Next) {
+        match next {
+            Next::New => self.editor.load(None, String::new()),
+            Next::Open(name) => {
+                let text = self.script_folder().and_then(|f| files::load(&f, &name));
+                match text {
+                    Ok(text) => self.editor.load(Some(name), text),
+                    Err(e) => self.tell(e),
                 }
             }
-            Err(e) => self.error = Some(e.0),
+            Next::Example(i) => {
+                let text = editor::EXAMPLES[i].1;
+                self.editor.load(None, text.into());
+                self.run_script(text.into());
+            }
+            Next::Quit => self.quit = true,
         }
+    }
+
+    /// Asks before changes to your script are lost, also when you close the
+    /// window.
+    fn closing(&mut self, ctx: &egui::Context) {
+        let closing = ctx.input(|i| i.viewport().close_requested());
+        if closing && !self.quit && self.editor.modified() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.editor.asking = Some(Next::Quit);
+        }
+        let Some(next) = self.editor.asking.clone() else {
+            return;
+        };
+        let (mut discard, mut cancel) = (false, false);
+        dialog("Your script has changes").show(ctx, |ui| {
+            ui.label("They are not saved. Discard them?");
+            ui.horizontal(|ui| {
+                discard = ui.button("Discard").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+            cancel |= ui.input(|i| i.key_pressed(Key::Escape));
+        });
+        if discard || cancel {
+            self.editor.asking = None;
+        }
+        if discard {
+            self.go_on(next);
+        }
+        if self.quit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn list_files(&self) -> String {
+        let folder = self.folder.as_deref();
+        let row = |what: &str, names: Vec<String>| match names[..] {
+            [] => format!("{what}: none yet"),
+            _ => format!("{what}: {}", names.join(", ")),
+        };
+        let scenes = row("Scenes", folder.map(files::list).unwrap_or_default());
+        let scripts = row("Scripts", files::list_scripts(folder));
+        format!("{scenes}\n{scripts}")
+    }
+
+    fn save_from_terminal(&mut self, name: String) -> Result<String, String> {
+        if name.is_empty() || self.name.as_ref() == Some(&name) {
+            self.save();
+            return Ok(String::new());
+        }
+        if (self.folder.as_deref()).is_some_and(|f| files::exists(f, &name)) {
+            // Replacing takes a click.
+            self.saving = Some((File::Scene, name));
+            return Ok(String::new());
+        }
+        self.save_as(File::Scene, &name);
+        Ok(String::new())
+    }
+
+    /// Undo, redo and save. While you type, undo is the text field's own.
+    fn shortcuts(&mut self, ui: &egui::Ui) {
+        if ui.input_mut(|i| i.consume_shortcut(&TERMINAL)) {
+            self.toggle(Tool::Terminal);
+        }
+        if self.tool == Some(Tool::Script) && ui.input_mut(|i| i.consume_shortcut(&RUN)) {
+            self.run_script(self.editor.text.clone());
+        }
+        if ui.input_mut(|i| i.consume_shortcut(&SAVE)) {
+            if self.editor.focused {
+                self.save_script();
+            } else {
+                self.save();
+            }
+        }
+        if ui.ctx().egui_wants_keyboard_input() {
+            return;
+        }
+        // Redo first: undo is the same without Shift.
+        if ui.input_mut(|i| i.consume_shortcut(&REDO)) {
+            self.redo();
+        } else if ui.input_mut(|i| i.consume_shortcut(&UNDO)) {
+            self.undo();
+        }
+    }
+
+    fn toggle(&mut self, tool: Tool) {
+        self.tool = (self.tool != Some(tool)).then_some(tool);
+        self.terminal.focus = self.tool == Some(Tool::Terminal);
+    }
+
+    /// Undo also stops a script, and takes back all that it did.
+    fn undo(&mut self) -> bool {
+        self.halt();
+        let done = self.history.undo(&mut self.doc);
+        if done {
+            self.replaced();
+        }
+        done
+    }
+
+    fn redo(&mut self) -> bool {
+        self.halt();
+        let done = self.history.redo(&mut self.doc);
+        if done {
+            self.replaced();
+        }
+        done
+    }
+
+    fn new_scene(&mut self) {
+        self.halt();
+        self.settle();
+        self.doc = Document::default();
+        self.name = None;
+        self.replaced();
+        self.history.settle(&self.doc);
+    }
+
+    /// After something other than typing has changed the functions.
+    fn replaced(&mut self) {
+        self.text = self.doc.f.clone();
+        self.vector_text = self.doc.field.clone();
+        self.error = None;
+        self.vector_errors = [const { None }; 3];
+        self.grab = None;
+        self.refresh();
+    }
+
+    /// Reads the text field again after an edit.
+    fn text_changed(&mut self) {
+        self.error = Expr::parse(&self.text).err().map(|e| e.0);
+        if self.error.is_none() {
+            self.doc.f = self.text.clone();
+        }
+        self.refresh();
+    }
+
+    /// The same for component `k` of the vector field.
+    fn vector_changed(&mut self, k: usize) {
+        self.vector_errors[k] = Expr::parse(&self.vector_text[k]).err().map(|e| e.0);
+        if self.vector_errors[k].is_none() {
+            self.doc.field[k] = self.vector_text[k].clone();
+        }
+        self.refresh();
+    }
+
+    /// Brings the functions and ranges up to date with the document.
+    fn refresh(&mut self) {
+        let v = &{ self.doc.vectors };
+        let d = &mut self.doc;
+        let [x, y, z] = d.field.clone();
+        let now = MadeFrom {
+            text: [d.f.clone(), x, y, z],
+            shown: (v.on, v.source, v.shown),
+            auto: d.auto_range,
+        };
+        if self.made_from.as_ref() == Some(&now) {
+            return;
+        }
+        if self.made_from.as_ref().is_none_or(|m| m.text != now.text) {
+            self.edit += 1;
+            let c = &mut self.content;
+            let all = std::iter::once(&mut c.function).chain(&mut c.typed);
+            for (f, text) in all.zip(&now.text) {
+                if let Ok(new) = Expr::parse(text) {
+                    *f = new;
+                }
+            }
+        }
+        if d.auto_range {
+            d.range = measure(&self.content, v).max;
+        }
+        self.strength = strength(&self.content, v);
+        self.made_from = Some(now);
+    }
+
+    fn pick_function(&mut self, text: &str) {
+        self.text = text.into();
+        self.doc.auto_range = true;
+        // To see it.
+        let v = &mut self.doc.vectors;
+        if v.source == Source::Typed {
+            v.shown = Shown::Function;
+        }
+        self.text_changed();
+    }
+
+    fn pick_field(&mut self, text: [&str; 3]) {
+        self.vector_text = text.map(String::from);
+        let v = &mut self.doc.vectors;
+        (v.on, v.source) = (true, Source::Typed);
+        (0..3).for_each(|k| self.vector_changed(k));
+    }
+
+    fn tell(&mut self, text: impl Into<String>) {
+        self.note = Some((text.into(), 4.0));
+    }
+
+    /// Saves under the name it has, or asks for one.
+    fn save(&mut self) {
+        match self.name.clone() {
+            Some(name) => self.save_as(File::Scene, &name),
+            None => self.saving = Some((File::Scene, String::new())),
+        }
+    }
+
+    fn folder_of(&self, what: File) -> Option<PathBuf> {
+        let folder = self.folder.clone()?;
+        Some(match what {
+            File::Scene => folder,
+            File::Script => files::scripts(&folder),
+        })
+    }
+
+    fn save_as(&mut self, what: File, name: &str) {
+        let Some(folder) = self.folder_of(what) else {
+            return self.tell("There is no home folder to save in");
+        };
+        let saved = match what {
+            File::Scene => files::save(&folder, name, &self.doc),
+            File::Script => files::store(&folder, name, &self.editor.text),
+        };
+        match saved {
+            Ok(path) => {
+                self.tell(format!("Saved as {}", path.display()));
+                self.saving = None;
+                if what == File::Scene {
+                    self.name = Some(name.into());
+                } else {
+                    self.editor.name = Some(name.into());
+                    self.editor.saved = self.editor.text.clone();
+                }
+            }
+            Err(e) => self.tell(e),
+        }
+    }
+
+    fn open(&mut self, name: &str) -> Result<(), String> {
+        let folder = self.folder.clone().ok_or("There is no home folder")?;
+        let doc = files::open(&folder, name)?;
+        self.halt();
+        self.settle();
+        self.doc = doc;
+        self.name = Some(name.into());
+        self.replaced();
+        self.history.settle(&self.doc);
+        Ok(())
+    }
+
+    fn save_window(&mut self, ctx: &egui::Context) {
+        let Some((what, mut name)) = self.saving.clone() else {
+            return;
+        };
+        let Some(folder) = self.folder_of(what) else {
+            self.saving = None;
+            return;
+        };
+        let noun = if what == File::Scene {
+            "scene"
+        } else {
+            "script"
+        };
+        let (mut save, mut cancel) = (false, false);
+        dialog(&format!("Save {noun}")).show(ctx, |ui| {
+            let field = ui.add(egui::TextEdit::singleline(&mut name).hint_text("Name"));
+            // Ready to type when it opens.
+            if self.saving.as_ref().is_some_and(|(_, n)| n.is_empty()) && name.is_empty() {
+                field.request_focus();
+            }
+            let there = files::exists(&folder, name.trim());
+            if there {
+                ui.weak(format!("This replaces the {noun} of that name."));
+            }
+            ui.horizontal(|ui| {
+                save = ui.button(if there { "Replace" } else { "Save" }).clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+            let (enter, escape) =
+                ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
+            // Replacing takes a click.
+            save |= enter && !there;
+            cancel |= escape;
+        });
+        self.saving = (!cancel).then(|| (what, name.clone()));
+        if save {
+            self.save_as(what, name.trim());
+        }
+    }
+
+    fn scene_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("Scene", |ui| {
+            if ui.button("New").clicked() {
+                self.new_scene();
+                self.terminal.say(Tone::Quiet, "new");
+            }
+            let save = egui::Button::new("Save").shortcut_text(ui.ctx().format_shortcut(&SAVE));
+            if ui.add(save).clicked() {
+                self.save();
+            }
+            if ui.button("Save as…").clicked() {
+                self.saving = Some((File::Scene, String::new()));
+            }
+            ui.separator();
+            let undo = egui::Button::new("Undo").shortcut_text(ui.ctx().format_shortcut(&UNDO));
+            if ui.add_enabled(self.history.can_undo(), undo).clicked() {
+                self.undo();
+            }
+            let redo = egui::Button::new("Redo").shortcut_text(ui.ctx().format_shortcut(&REDO));
+            if ui.add_enabled(self.history.can_redo(), redo).clicked() {
+                self.redo();
+            }
+            let names = self.folder.as_deref().map(files::list).unwrap_or_default();
+            if !names.is_empty() {
+                ui.separator();
+                ui.weak("Open");
+                egui::ScrollArea::vertical()
+                    .max_height(300.0)
+                    .show(ui, |ui| {
+                        for name in names {
+                            let now = self.name.as_ref() == Some(&name);
+                            if ui.selectable_label(now, &name).clicked() {
+                                match self.open(&name) {
+                                    Ok(()) => {
+                                        let line = format!("open {name}");
+                                        self.terminal.say(Tone::Quiet, &line);
+                                    }
+                                    Err(e) => self.tell(e),
+                                }
+                                ui.close();
+                            }
+                        }
+                    });
+            }
+        });
+    }
+
+    fn examples(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("Examples", |ui| {
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.weak("Functions f");
+                    for (name, text) in EXAMPLES {
+                        if ui.selectable_label(self.text == text, name).clicked() {
+                            self.pick_function(text);
+                            ui.close();
+                        }
+                    }
+                });
+                ui.separator();
+                ui.vertical(|ui| {
+                    ui.weak("Vector fields F");
+                    let v = &self.doc.vectors;
+                    let typed = v.on && v.source == Source::Typed;
+                    for (name, text) in vectors::EXAMPLES {
+                        let now = typed && self.vector_text == text;
+                        if ui.selectable_label(now, name).clicked() {
+                            self.pick_field(text);
+                            ui.close();
+                        }
+                    }
+                });
+                ui.separator();
+                ui.vertical(|ui| {
+                    ui.weak("Scripts");
+                    for (i, (name, _)) in editor::EXAMPLES.iter().enumerate() {
+                        if ui.selectable_label(false, *name).clicked() {
+                            self.tool = Some(Tool::Script);
+                            self.ask_or_do(Next::Example(i));
+                            ui.close();
+                        }
+                    }
+                });
+            });
+        });
     }
 
     fn controls(&mut self, ui: &mut egui::Ui) {
+        const HINT: &str = "x, y, z, t, r = distance from the origin, pi, e\n\
+             + - * / ^, and 2x or x y for products\n\
+             sin cos tan asin acos atan sinh cosh tanh exp ln log sqrt abs sign step gauss\n\
+             min(a, b) max mod atan2 pow";
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.label("f(x, y, z, t) =");
+            self.scene_menu(ui);
+            self.examples(ui);
+            let keys = ui.ctx().format_shortcut(&TERMINAL);
+            for (tool, name, help) in [
+                (
+                    Tool::Terminal,
+                    "Terminal",
+                    format!("Type commands ({keys})"),
+                ),
+                (Tool::Script, "Script", "Write and run scripts".into()),
+            ] {
+                let button = ui.selectable_label(self.tool == Some(tool), name);
+                if button.on_hover_text(help).clicked() {
+                    self.toggle(tool);
+                }
+            }
+            ui.label("f =");
+            let timed = self.content.uses_time(&self.doc.vectors);
+            let room = if timed { 190.0 } else { 0.0 };
             let field = egui::TextEdit::singleline(&mut self.text)
                 .id_salt("function")
                 .font(egui::TextStyle::Monospace)
-                .desired_width(f32::INFINITY);
-            if ui.add(field).changed() {
+                .desired_width(ui.available_width() - room);
+            if ui.add(field).on_hover_text(HINT).changed() {
                 self.text_changed();
             }
-        });
-        // Always one line, so the picture doesn't jump while you type.
-        match &self.error {
-            Some(e) => ui.colored_label(draw::solid(palette::VERMILLION), e),
-            None => ui.weak(
-                "r = distance from the origin, pi, e, ^, sin cos tan asin acos atan sinh cosh \
-                 tanh exp ln log sqrt abs sign step gauss min(a, b) max mod atan2 …",
-            ),
-        };
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            for (name, text) in EXAMPLES {
-                if ui.selectable_label(self.text == text, name).clicked() {
-                    self.text = text.into();
-                    self.auto_range = true;
-                    self.text_changed();
+            if timed {
+                let name = if self.doc.playing { "Pause" } else { "Play" };
+                if ui.button(name).clicked() {
+                    self.doc.playing = !self.doc.playing;
+                }
+                let t = egui::DragValue::new(&mut self.doc.t);
+                ui.add(t.speed(0.02).max_decimals(2).prefix("t = "));
+                if ui.button("Reset").clicked() {
+                    self.doc.t = 0.0;
                 }
             }
-            ui.separator();
-            for look in [Look::River, Look::Curvature] {
-                ui.selectable_value(&mut self.view.look, look, format!("{look:?} look"));
-            }
         });
-        ui.horizontal_wrapped(|ui| {
-            for p in Preset::ALL {
-                if ui.button(p.name()).clicked() {
-                    self.view.slice = p.slice_box();
+        let v = &self.doc.vectors;
+        if v.on && v.source == Source::Typed {
+            ui.horizontal(|ui| {
+                ui.label("F =");
+                let width = ui.available_width() / 3.0 - 28.0;
+                for (k, name) in ["x", "y", "z"].into_iter().enumerate() {
+                    ui.weak(name);
+                    let field = egui::TextEdit::singleline(&mut self.vector_text[k])
+                        .id_salt(("vector", k))
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(width);
+                    if ui.add(field).on_hover_text(HINT).changed() {
+                        self.vector_changed(k);
+                    }
                 }
-            }
-            ui.separator();
-            let timed = self.function.uses_time();
-            let play = egui::Checkbox::new(&mut self.playing, "Play");
-            ui.add_enabled(timed, play);
-            let t = egui::DragValue::new(&mut self.view.t)
-                .speed(0.02)
-                .max_decimals(2)
-                .prefix("t = ");
-            ui.add_enabled(timed, t);
-            if ui.add_enabled(timed, egui::Button::new("t = 0")).clicked() {
-                self.view.t = 0.0;
-            }
-            ui.separator();
-            let max = &mut self.view.scale.max;
-            let speed = *max * 0.01;
-            let range = egui::DragValue::new(max)
-                .speed(speed)
-                .range(1e-9..=1e300)
-                .prefix("Colours: ±");
-            if ui.add(range).changed() {
-                self.auto_range = false;
-            }
-            if ui.checkbox(&mut self.auto_range, "Auto").changed() && self.auto_range {
-                self.view.scale = measure(&self.function);
-            }
-            ui.separator();
-            ui.checkbox(&mut self.bloom, "Bloom");
-        });
+            });
+        }
         ui.add_space(4.0);
     }
 
+    /// What is wrong with the text, if anything.
+    fn mistake(&self) -> Option<&String> {
+        let v = &self.doc.vectors;
+        let typed = v.on && v.source == Source::Typed;
+        let mut errors = self.vector_errors.iter().flatten();
+        self.error.as_ref().or(errors.next().filter(|_| typed))
+    }
+
     fn interact(&mut self, ui: &egui::Ui, response: &egui::Response, rect: Rect) {
-        let view = &mut self.view;
+        let view = &mut self.doc;
         if response.double_clicked() {
-            view.camera = Camera::default();
+            let _ = Action::ResetCamera.apply(view);
             return;
         }
+        let size = [rect.width() as f64, rect.height() as f64];
+        if response.clicked()
+            && let Some(p) = response.interact_pointer_pos()
+        {
+            let at = [(p.x - rect.left()) as f64, (p.y - rect.top()) as f64];
+            let ray = view.camera.ray(at, size);
+            if let Some(i) = Field::new(&view.parts).pick(view.camera.eye(), ray) {
+                view.selected = i;
+            }
+        }
+        let shape = &mut view.parts[view.selected].shape;
         let shift = ui.input(|i| i.modifiers.shift);
         let d = response.drag_delta();
         if response.drag_started_by(PointerButton::Primary) && !shift {
             self.grab = ui
                 .input(|i| i.pointer.press_origin())
-                .and_then(|p| handles::at(&view.camera, &view.slice, p, rect));
+                .and_then(|p| handles::at(&view.camera, shape, p, rect));
         }
         if response.drag_stopped() {
             self.grab = None;
         }
         let primary = response.dragged_by(PointerButton::Primary);
         if let (Some(h), true) = (self.grab, primary) {
-            handles::drag(&view.camera, &mut view.slice, h, d, rect);
+            handles::drag(&view.camera, shape, h, d, rect);
         } else if response.dragged_by(PointerButton::Secondary) || (shift && primary) {
-            view.camera
-                .pan(d.x as f64, d.y as f64, rect.height() as f64);
+            view.camera.pan(d.x as f64, d.y as f64, size[1]);
         } else if primary {
             view.camera.orbit(d.x as f64, d.y as f64);
         }
@@ -253,75 +989,433 @@ impl App {
         let rect = ui.max_rect();
         let response = ui.interact(rect, ui.scope_id().with("block"), Sense::click_and_drag());
         self.interact(ui, &response, rect);
-        if self.playing && self.function.uses_time() {
-            self.view.t += ui.input(|i| i.stable_dt).min(0.1) as f64;
+        self.refresh();
+        let passed = ui.input(|i| i.stable_dt).min(0.1) as f64;
+        let v = &self.doc.vectors;
+        if self.doc.playing && self.content.uses_time(v) {
+            self.doc.t += passed;
+            ui.ctx().request_repaint();
+        }
+        if v.on && v.flow && v.draws(Drawn::Streamlines) {
+            self.flow += passed;
             ui.ctx().request_repaint();
         }
 
         let ppp = ui.ctx().pixels_per_point();
-        let mesh = match &self.cache {
-            Some((v, r, s, mesh)) if (*v, *r, *s) == (self.view, rect, ppp) => Arc::clone(mesh),
-            _ => {
-                let View {
-                    camera,
-                    slice,
-                    look,
-                    t,
-                    scale,
-                    edit: _,
-                } = self.view;
-                let f = |p| self.function.eval(p, t);
-                let shapes = block_shapes(&camera, rect, &slice, &f, scale, look);
-                Arc::new(StageMesh::tessellate(shapes, rect, ppp))
-            }
+        let (size, seconds) = (rect.size(), passed as f32);
+        let d = &self.doc;
+        let view = View {
+            parts: d.parts.clone(),
+            camera: d.camera,
+            style: d.style,
+            t: d.t,
+            scale: Scale { max: d.range },
+            edit: self.edit,
+            vectors: d.vectors,
+            strength: self.strength,
+            flow: self.flow,
         };
-        self.cache = Some((self.view, rect, ppp, Arc::clone(&mesh)));
+        let mesh = (self.picture).update(&view, size, ppp, &self.content, seconds);
+        if self.picture.moving {
+            ui.ctx().request_repaint();
+        }
 
         let painter = ui.painter().with_clip_rect(rect);
-        painter.add(StageCallback::new(0, mesh, rect, ppp, self.bloom).shape(rect));
+        painter.add(StageCallback::new(0, mesh, rect, ppp, view.style.glow).shape(rect));
         // Handles and labels go on after the stage, so they stay crisp.
-        handles::paint(
-            &self.view.camera,
-            &self.view.slice,
-            self.grab,
-            &painter,
-            rect,
-        );
+        let shape = &view.parts[self.doc.selected].shape;
+        if view.parts.len() > 1 {
+            handles::guide(&view.camera, shape, &painter, rect);
+        }
+        handles::paint(&view.camera, shape, self.grab, &painter, rect);
+        // Over the picture, so that nothing moves while you type.
+        let corner = rect.left_top() + egui::vec2(12.0, 10.0);
+        let font = egui::FontId::proportional(14.0);
+        if let Some(e) = self.mistake() {
+            let color = draw::solid(palette::VERMILLION);
+            painter.text(corner, egui::Align2::LEFT_TOP, e, font, color);
+        } else if let Some((text, left)) = &mut self.note {
+            let color = draw::solid(palette::TEXT);
+            painter.text(corner, egui::Align2::LEFT_TOP, text, font, color);
+            *left -= passed;
+            ui.ctx().request_repaint();
+        }
+        self.note.take_if(|(_, left)| *left <= 0.0);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scene::Part;
+    use crate::slicebox::Preset;
 
     #[test]
     fn every_example_is_a_function_with_a_range() {
         for (name, text) in EXAMPLES {
-            let f = Expr::parse(text).expect(name);
-            assert!(f.eval([1.0, 2.0, 3.0], 0.5).is_finite(), "{name}");
-            assert!(measure(&f).max > 0.1, "{name}");
+            let mut app = App {
+                text: text.into(),
+                ..Default::default()
+            };
+            app.text_changed();
+            assert_eq!(app.error, None, "{name}");
+            let value = app.content.function.eval([1.0, 2.0, 3.0], 0.5);
+            assert!(value.is_finite(), "{name}");
+            assert!(app.doc.range > 0.1, "{name}");
         }
     }
 
     #[test]
     fn a_mistake_keeps_the_last_picture() {
         let mut app = App::default();
-        let before = app.view;
+        let before = app.doc.clone();
         app.text = "sin(".into();
         app.text_changed();
         assert!(app.error.is_some());
-        assert_eq!(app.view, before);
+        assert_eq!(app.doc, before);
         app.text = "7x/11".into();
         app.text_changed();
         assert!(app.error.is_none());
-        assert_ne!(app.view, before);
-        assert!((app.view.scale.max - 6.7).abs() < 0.1);
+        assert_ne!(app.doc, before);
+        assert!((app.doc.range - 6.7).abs() < 0.1);
         // A range set by hand survives an edit.
-        app.auto_range = false;
-        app.view.scale.max = 2.0;
+        app.doc.auto_range = false;
+        app.doc.range = 2.0;
         app.text = "100x".into();
         app.text_changed();
-        assert_eq!(app.view.scale.max, 2.0);
+        assert_eq!(app.doc.range, 2.0);
+    }
+
+    #[test]
+    fn vector_components_are_read_one_by_one() {
+        let mut app = App::default();
+        app.doc.vectors.on = true;
+        app.vector_text = ["3".into(), "4 +".into(), "0".into()];
+        (0..3).for_each(|k| app.vector_changed(k));
+        assert!(app.vector_errors[1].is_some() && app.vector_errors[0].is_none());
+        app.vector_text[1] = "4".into();
+        app.vector_changed(1);
+        assert!(app.vector_errors[1].is_none());
+        assert_eq!(app.strength.max, 5.0);
+        // The surface can show the field instead of f.
+        app.doc.vectors.shown = Shown::Strength;
+        app.refresh();
+        assert_eq!(app.doc.range, 5.0);
+        app.doc.vectors.on = false;
+        app.refresh();
+        assert_ne!(app.doc.range, 5.0);
+    }
+
+    #[test]
+    fn examples_show_what_was_picked() {
+        let mut app = App::default();
+        app.pick_field(vectors::EXAMPLES[2].1);
+        assert!(app.doc.vectors.on && app.mistake().is_none());
+        assert_eq!(app.doc.vectors.shown, Shown::Nothing);
+        app.pick_function(EXAMPLES[3].1);
+        assert_eq!(app.doc.vectors.shown, Shown::Function);
+        assert!(app.doc.vectors.on && app.mistake().is_none());
+    }
+
+    #[test]
+    fn undo_takes_back_a_whole_change() {
+        let mut app = App::default();
+        let (text, range) = (app.text.clone(), app.doc.range);
+        app.pick_function("100x");
+        app.history.settle(&app.doc);
+        assert!(app.doc.range > 100.0);
+        app.undo();
+        assert_eq!((&app.text, app.doc.range), (&text, range));
+        assert_eq!(app.content.function.eval([1.0; 3], 0.0), {
+            Expr::parse(&text).unwrap().eval([1.0; 3], 0.0)
+        });
+        app.redo();
+        assert_eq!(app.text, "100x");
+        assert_eq!(app.content.function.eval([1.0; 3], 0.0), 100.0);
+    }
+
+    #[test]
+    fn a_scene_comes_back_as_it_was() {
+        let dir = std::env::temp_dir().join(format!("ferrovis-app-{}", std::process::id()));
+        let mut app = App {
+            folder: Some(dir.clone()),
+            ..Default::default()
+        };
+        app.pick_function("x y");
+        app.pick_field(["1", "2", "2"]);
+        app.save();
+        assert!(app.saving.is_some(), "asks for a name");
+        app.save_as(File::Scene, "one");
+        assert!(app.saving.is_none());
+        let saved = app.doc.clone();
+        app.pick_function("z");
+        app.history.settle(&app.doc);
+        app.open("one").unwrap();
+        assert_eq!(files::write(&app.doc), files::write(&saved));
+        assert_eq!((app.text.as_str(), app.strength.max), ("x y", 3.0));
+        // Opening the wrong one can be undone.
+        app.undo();
+        assert_eq!(app.text, "z");
+        assert!(app.open("missing").is_err());
+        assert_eq!(app.text, "z");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Runs frames until scripts are done, or for two seconds.
+    fn frames(app: &mut App, ctx: &egui::Context) {
+        let start = std::time::Instant::now();
+        loop {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 900.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.show(ui));
+            output.textures_delta.clear();
+            if !app.running() || start.elapsed().as_secs() > 2 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn the_terminal_and_the_panel_are_one() {
+        let ctx = egui::Context::default();
+        let mut app = App {
+            folder: None,
+            tool: Some(Tool::Terminal),
+            ..Default::default()
+        };
+        frames(&mut app, &ctx);
+        let enter = |app: &mut App, line: &str| {
+            app.obey(line);
+            frames(app, &ctx);
+        };
+        enter(&mut app, "add sphere at 3 0 2");
+        assert_eq!(app.doc.parts[1].shape.center, [3.0, 0.0, 2.0]);
+        assert!(app.terminal.text().contains("shape 2"));
+        enter(&mut app, "f = 50x");
+        assert_eq!((app.text.as_str(), app.doc.range > 50.0), ("50x", true));
+        // A script is one step.
+        enter(
+            &mut app,
+            "for i in 0..5 { look.glow = i / 10.0; wait(0.01); s1.y = i; }",
+        );
+        assert_eq!(
+            (app.doc.parts[0].shape.center[1], app.doc.style.glow),
+            (4.0, 0.4)
+        );
+        enter(&mut app, "undo");
+        assert_eq!(
+            (app.doc.parts[0].shape.center[1], app.text.as_str()),
+            (0.0, "50x")
+        );
+        enter(&mut app, "undo");
+        assert_ne!(app.text, "50x");
+        enter(&mut app, "redo");
+        assert_eq!(app.text, "50x");
+        // What you do elsewhere shows up as a command.
+        app.terminal.clear();
+        app.doc.style.glow = 0.25;
+        frames(&mut app, &ctx);
+        assert_eq!(app.terminal.text(), "look.glow = 0.25;\n");
+        enter(&mut app, "look.glow = 99");
+        assert!(app.terminal.text().contains("look.glow goes from 0 to"));
+        // Undo stops a script that goes on.
+        app.obey("let n = 0; loop { n += 1; s1.x = 1 + n % 5; wait(0.005); }");
+        for _ in 0..20 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.show(ui));
+            output.textures_delta.clear();
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        assert!(app.running());
+        app.obey("undo");
+        assert!(!app.running());
+        frames(&mut app, &ctx);
+        assert_eq!(
+            (app.doc.parts[0].shape.center[0], app.doc.style.glow),
+            (0.0, 0.25)
+        );
+    }
+
+    #[test]
+    fn keys_in_the_terminal_and_the_editor() {
+        let ctx = egui::Context::default();
+        let mut app = App {
+            folder: None,
+            ..Default::default()
+        };
+        let press = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 900.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.show(ui));
+            output.textures_delta.clear();
+        };
+        let key = |app: &mut App, key, modifiers| {
+            for pressed in [true, false] {
+                let event = egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                };
+                press(app, vec![event]);
+            }
+        };
+        let write = |app: &mut App, text: &str| press(app, vec![egui::Event::Text(text.into())]);
+        press(&mut app, vec![]);
+        key(&mut app, Key::J, Modifiers::COMMAND);
+        assert!(app.tool == Some(Tool::Terminal));
+        // Ready to type at once, and again after each line.
+        write(&mut app, "look.gl");
+        key(&mut app, Key::Tab, Modifiers::NONE);
+        write(&mut app, " 0.5");
+        key(&mut app, Key::Enter, Modifiers::NONE);
+        frames(&mut app, &ctx);
+        assert_eq!(app.doc.style.glow, 0.5);
+        write(&mut app, "s1 x 2");
+        key(&mut app, Key::Enter, Modifiers::NONE);
+        frames(&mut app, &ctx);
+        assert_eq!(app.doc.parts[0].shape.center[0], 2.0);
+        // Up twice, and a change to that line.
+        key(&mut app, Key::ArrowUp, Modifiers::NONE);
+        key(&mut app, Key::ArrowUp, Modifiers::NONE);
+        write(&mut app, "5");
+        key(&mut app, Key::Enter, Modifiers::NONE);
+        frames(&mut app, &ctx);
+        assert_eq!(app.doc.style.glow, 0.55);
+        // The script runs with keys too, and doesn't get a line break from it.
+        app.toggle(Tool::Script);
+        app.editor.text = "look.glow = 2;".into();
+        key(&mut app, Key::Enter, Modifiers::COMMAND);
+        frames(&mut app, &ctx);
+        assert_eq!(app.doc.style.glow, 2.0);
+        assert_eq!(app.editor.text, "look.glow = 2;");
+    }
+
+    #[test]
+    fn scripts_are_kept_and_run() {
+        let dir = std::env::temp_dir().join(format!("ferrovis-scripts-{}", std::process::id()));
+        let ctx = egui::Context::default();
+        let mut app = App {
+            folder: Some(dir.clone()),
+            tool: Some(Tool::Script),
+            ..Default::default()
+        };
+        frames(&mut app, &ctx);
+        app.editor.text = "fn half(x) { x / 2.0 }\nlook.glow = half(3);\nlook.glow = 9;".into();
+        app.obey("run");
+        frames(&mut app, &ctx);
+        assert!(app.terminal.text().contains("look.glow goes from"));
+        // What it had not shown yet is dropped: no half changes.
+        assert_eq!(app.doc.style.glow, 1.0);
+        // A script that is not saved is not lost.
+        app.ask_or_do(Next::New);
+        assert!(app.editor.asking.is_some() && !app.editor.text.is_empty());
+        app.editor.asking = None;
+        app.save_as(File::Script, "Tools");
+        assert!(!app.editor.modified());
+        app.ask_or_do(Next::New);
+        assert!(app.editor.text.is_empty());
+        // Its functions can be used in the terminal.
+        app.obey("look.glow = half(1)");
+        frames(&mut app, &ctx);
+        assert_eq!(app.doc.style.glow, 0.5);
+        app.obey("edit Tools");
+        assert_eq!(app.editor.name.as_deref(), Some("Tools"));
+        app.obey("files");
+        assert!(app.terminal.text().contains("Scripts: Tools"));
+        app.obey("run Nothing");
+        assert!(app.terminal.text().contains("Could not open"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Clicks and drags all over the window, and looks for a crash or numbers
+    /// out of bounds.
+    #[test]
+    fn random_clicking_does_no_harm() {
+        for vectors in [false, true] {
+            click_around(vectors);
+        }
+    }
+
+    fn click_around(vectors: bool) {
+        let mut app = App {
+            // Clicks must not touch real files.
+            folder: None,
+            tool: vectors.then_some(Tool::Script),
+            ..Default::default()
+        };
+        app.doc.vectors.on = vectors;
+        // Random clicks seldom get through the menu that adds shapes.
+        for preset in [Preset::Sphere, Preset::Flat, Preset::Cylinder] {
+            app.doc.parts.push(Part::new(preset.slice_box()));
+        }
+        let before = app.doc.clone();
+        let mut changed = [false; 4];
+        let ctx = egui::Context::default();
+        let size = egui::vec2(900.0, 900.0);
+        let mut seed = 7_u32;
+        let mut random = |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % n
+        };
+        for _ in 0..500 {
+            // Mostly the panel, otherwise the picture.
+            let from = if random(3) > 0 {
+                egui::pos2(630.0 + random(265) as f32, 30.0 + random(800) as f32)
+            } else {
+                egui::pos2(random(650) as f32, 100.0 + random(500) as f32)
+            };
+            let still = random(2) == 0;
+            let to = from + egui::vec2(random(80) as f32 - 40.0, random(80) as f32 - 40.0);
+            let to = if still { from } else { to };
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            };
+            for events in [
+                vec![egui::Event::PointerMoved(from)],
+                vec![button(from, true)],
+                vec![egui::Event::PointerMoved(to)],
+                vec![button(to, false)],
+            ] {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    events,
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| app.show(ui));
+                output.textures_delta.clear();
+            }
+            let (now, old) = (&app.doc, &before);
+            changed[0] |= now.parts != old.parts;
+            changed[1] |= now.style != old.style;
+            changed[2] |= now.vectors != old.vectors;
+            changed[3] |= now.camera != old.camera;
+            // Whatever you do, it can be saved and opened again.
+            let again = files::read(&files::write(&app.doc));
+            assert_eq!(again.map(|d| d.parts.len()), Ok(app.doc.parts.len()));
+            let parts = &app.doc.parts;
+            assert!((1..=8).contains(&parts.len()) && app.doc.selected < parts.len());
+            for p in parts {
+                assert!(p.shape.half.iter().all(|h| (0.0..=REACH).contains(h)));
+                assert!(p.shape.center.iter().all(|c| c.is_finite()));
+            }
+        }
+        assert_eq!(changed, [true; 4], "shapes, look, vectors, camera");
     }
 
     /// Clicks into the field and types, as a person would.
@@ -355,7 +1449,7 @@ mod tests {
         frame(vec![button(false)]);
         frame(vec![egui::Event::Text("x^2 + t".into())]);
         assert_eq!(app.text, "x^2 + t");
-        assert_eq!(app.function.eval([3.0, 0.0, 0.0], 1.0), 10.0);
+        assert_eq!(app.content.function.eval([3.0, 0.0, 0.0], 1.0), 10.0);
         assert!(app.error.is_none());
     }
 }

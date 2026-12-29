@@ -1,10 +1,16 @@
-//! Turns 3D lines and surfaces into egui shapes, projected on the CPU.
+//! Turns meshes and lines in space into triangles for the GPU, projected on
+//! the CPU.
+//!
+//! Every vertex keeps a depth, so the GPU can tell what is in front. It is
+//! NEAR / distance: 1 at the near plane, toward 0 far away. Unlike the
+//! distance itself this is exact between the corners of a triangle.
 
-use eframe::egui::{Color32, Mesh, Pos2, Rect, Shape, Stroke, pos2};
+use eframe::egui::{Color32, Vec2, vec2};
 
-use crate::camera::Projector;
+use crate::camera::{NEAR, Projector};
+use crate::mesh::{Mesh, Point, cut_line};
 use crate::palette::Rgb;
-use crate::surface::Surface;
+use crate::stage::StageMesh;
 
 pub fn color(c: Rgb, alpha: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(c.0, c.1, c.2, (alpha.clamp(0.0, 1.0) * 255.0) as u8)
@@ -14,205 +20,222 @@ pub fn solid(c: Rgb) -> Color32 {
     color(c, 1.0)
 }
 
-fn to_screen(pr: &Projector, rect: Rect, p: [f64; 3]) -> Option<Pos2> {
-    pr.project(p)
-        .map(|(s, _)| pos2(rect.left() + s[0] as f32, rect.top() + s[1] as f32))
+/// How a line looks: its width in points, and its color where it is in view
+/// and where a surface is in front of it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pen {
+    pub width: f32,
+    pub seen: Color32,
+    pub hidden: Color32,
 }
 
-/// A 3D line at constant width on screen, cut where it passes behind the
-/// camera.
-pub fn line3(
-    out: &mut Vec<Shape>,
-    pr: &Projector,
-    rect: Rect,
-    points: &[[f64; 3]],
-    width: f32,
-    c: Color32,
-) {
-    let mut piece: Vec<Pos2> = Vec::new();
-    let mut flush = |piece: &mut Vec<Pos2>| {
-        let pts = thin(std::mem::take(piece), 1.0);
-        stroke(out, &pts, width, c, 0.0);
-    };
-    for w in points.windows(2) {
-        let (a, b) = (w[0], w[1]);
-        let (ca, cb) = (pr.clearance(a), pr.clearance(b));
-        if ca <= 0.0 && cb <= 0.0 {
-            continue;
-        }
-        let cut = || {
-            let t = ca / (ca - cb);
-            std::array::from_fn(|k| a[k] + t * (b[k] - a[k]))
-        };
-        let start = if ca > 0.0 { a } else { cut() };
-        let end = if cb > 0.0 { b } else { cut() };
-        if piece.is_empty() {
-            piece.extend(to_screen(pr, rect, start));
-        }
-        piece.extend(to_screen(pr, rect, end));
-        if cb <= 0.0 {
-            flush(&mut piece);
+/// Collects triangles. Washes must all come before the first line.
+pub struct Canvas {
+    pr: Projector,
+    /// Of the view, in points.
+    size: Vec2,
+    pixels_per_point: f32,
+    out: StageMesh,
+}
+
+impl Canvas {
+    pub fn new(pr: Projector, size: Vec2, pixels_per_point: f32) -> Self {
+        Canvas {
+            pr,
+            size,
+            pixels_per_point,
+            out: StageMesh::default(),
         }
     }
-    flush(&mut piece);
-}
 
-/// A see-through surface as a mesh of `n` cells, coloured at each vertex by
-/// `paint`. The GPU blends between vertices, so this is the smooth wash.
-///
-/// Only the part where `front` is positive is drawn, cut exactly along the
-/// outline so that a round surface gets a smooth edge.
-pub fn wash(
-    out: &mut Vec<Shape>,
-    pr: &Projector,
-    rect: Rect,
-    s: &Surface,
-    n: [usize; 2],
-    front: impl Fn([f64; 2]) -> f64,
-    paint: impl Fn([f64; 3]) -> Color32,
-) {
-    let mut mesh = Mesh::default();
-    let ([u0, u1], [v0, v1]) = (s.range_u, s.range_v);
-    let node = |i: usize, j: usize| {
-        [
-            u0 + (u1 - u0) * i as f64 / n[0] as f64,
-            v0 + (v1 - v0) * j as f64 / n[1] as f64,
-        ]
-    };
-    for i in 0..n[0] {
-        for j in 0..n[1] {
-            let cell = [
-                node(i, j),
-                node(i + 1, j),
-                node(i + 1, j + 1),
-                node(i, j + 1),
-            ];
-            let cell: Vec<[f64; 3]> = clip_polygon(&cell, &front)
-                .into_iter()
-                .map(|q| s.at(q))
-                .collect();
-            let clipped = clip_polygon(&cell, |p| pr.clearance(p));
-            let base = mesh.vertices.len() as u32;
-            for p in &clipped {
-                let Some(s) = to_screen(pr, rect, *p) else {
-                    continue;
+    pub fn finish(self) -> StageMesh {
+        self.out
+    }
+
+    /// Position on screen (points) and distance in front of the eye.
+    fn place(&self, p: Point) -> (Vec2, f64) {
+        let ([x, y], w) = self.pr.place(p);
+        (vec2(x as f32, y as f32), w)
+    }
+
+    fn vertex(&mut self, at: Vec2, w: f64, seen: Color32, hidden: Color32) -> u32 {
+        let x = at.x / self.size.x * 2.0 - 1.0;
+        let y = 1.0 - at.y / self.size.y * 2.0;
+        self.out.vertex([x, y, (NEAR / w) as f32], seen, hidden)
+    }
+
+    /// A surface, colored at each vertex. The GPU blends between vertices, and
+    /// shows only what is nearest. Where the color is fully transparent there
+    /// is no surface.
+    pub fn wash(&mut self, mesh: &Mesh, colors: &[Color32]) {
+        // Triangles that reach behind the camera are left out. That only
+        // happens with the camera inside a shape, a cell's width from the eye.
+        let vertices: Vec<Option<u32>> = mesh
+            .points
+            .iter()
+            .zip(colors)
+            .map(|(&p, &c)| {
+                (self.pr.clearance(p) > 0.0).then(|| {
+                    let (at, w) = self.place(p);
+                    self.vertex(at, w, c, c)
+                })
+            })
+            .collect();
+        for t in &mesh.triangles {
+            if let [Some(a), Some(b), Some(c)] = t.map(|i| vertices[i as usize]) {
+                self.out.wash_triangle([a, b, c]);
+            }
+        }
+    }
+
+    /// A line at constant width on screen, cut where it passes behind the
+    /// camera.
+    pub fn line(&mut self, points: &[Point], pen: Pen) {
+        let pr = self.pr;
+        let inks = [pen.seen, pen.hidden];
+        if inks == [Color32::TRANSPARENT; 2] {
+            return;
+        }
+        if points.iter().all(|&p| pr.clearance(p) > 0.0) {
+            self.visible_line(points, pen.width, |_| inks);
+        } else {
+            for piece in cut_line(points, |p| pr.clearance(p)) {
+                self.visible_line(&piece, pen.width, |_| inks);
+            }
+        }
+    }
+
+    /// A line whose colors, in view and hidden, change from point to point.
+    pub fn shaded_line(&mut self, points: &[Point], width: f32, inks: &[[Color32; 2]]) {
+        let pr = self.pr;
+        let mut from = 0;
+        // Points behind the camera end a piece. Here points are close together.
+        for i in 0..=points.len() {
+            if i == points.len() || pr.clearance(points[i]) <= 0.0 {
+                self.visible_line(&points[from..i], width, |k| inks[from + k]);
+                from = i + 1;
+            }
+        }
+    }
+
+    /// A flat arrowhead, facing the camera.
+    pub fn head(&mut self, [neck, tip]: [Point; 2], [seen, hidden]: [Color32; 2]) {
+        if self.pr.clearance(neck) <= 0.0 || self.pr.clearance(tip) <= 0.0 {
+            return;
+        }
+        let ((a, w), (b, _)) = (self.place(neck), self.place(tip));
+        // Its width doesn't shrink when it points at the camera.
+        let long = (0..3)
+            .map(|k| (tip[k] - neck[k]).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let half = (0.38 * long * self.pr.points_per_unit(w)) as f32;
+        let side = (b - a).normalized().rot90() * half;
+        let corners = [a + side, a - side, b];
+        let middle = (corners[0] + corners[1] + corners[2]) / 3.0;
+        let w = w * 0.996;
+        let gap = 1.0 / self.pixels_per_point;
+        let inner = corners.map(|c| self.vertex(c, w, seen, hidden));
+        let clear = Color32::TRANSPARENT;
+        let outer = corners.map(|c| {
+            let out = c + (c - middle).normalized() * 1.5 * gap;
+            self.vertex(out, w, clear, clear)
+        });
+        self.out.line_triangle(inner);
+        for k in 0..3 {
+            let n = (k + 1) % 3;
+            self.out.line_triangle([inner[k], inner[n], outer[n]]);
+            self.out.line_triangle([inner[k], outer[n], outer[k]]);
+        }
+    }
+
+    /// `inks` gives the colors, in view and hidden, at each of `points`.
+    fn visible_line(&mut self, points: &[Point], width: f32, inks: impl Fn(usize) -> [Color32; 2]) {
+        // Skip points closer than a pixel to the last one, keeping the ends.
+        let mut path: Vec<(Vec2, f64, usize)> = Vec::with_capacity(points.len());
+        let gap = 1.0 / self.pixels_per_point;
+        for (i, &p) in points.iter().enumerate() {
+            let (at, w) = self.place(p);
+            let next = (at, w, i);
+            if i + 1 == points.len() {
+                while path.len() > 1 && (path[path.len() - 1].0 - next.0).length() < gap {
+                    path.pop();
+                }
+                path.push(next);
+            } else if path.last().is_none_or(|l| (l.0 - next.0).length() >= gap) {
+                path.push(next);
+            }
+        }
+        if path.len() < 2 {
+            return;
+        }
+        let last = path.len() - 1;
+        let closed = last > 2 && points.first() == points.last();
+        let dir = |i: usize| (path[i + 1].0 - path[i].0).normalized();
+
+        // Across the line: transparent, solid, solid, transparent, so its
+        // edges are smooth.
+        let feather = gap;
+        let core = ((width - feather) / 2.0).max(0.0);
+        let across = [-core - feather, -core, core, core + feather];
+        let clear = Color32::TRANSPARENT;
+        let row = |canvas: &mut Self, i: usize, side: Vec2| -> [u32; 4] {
+            let (at, w, point) = path[i];
+            let [seen, hidden] = inks(point);
+            // A little toward the eye, to lie on top of its own surface.
+            let w = w * 0.996;
+            std::array::from_fn(|k| {
+                let (seen, hidden) = if k == 0 || k == 3 {
+                    (clear, clear)
+                } else {
+                    (seen, hidden)
                 };
-                mesh.colored_vertex(s, paint(*p));
+                canvas.vertex(at + side * across[k], w, seen, hidden)
+            })
+        };
+        let mut before: Option<[u32; 4]> = None;
+        for i in 0..=last {
+            let into = match i {
+                0 if closed => dir(last - 1),
+                0 => dir(0),
+                _ => dir(i - 1),
+            };
+            let onward = match i {
+                _ if i < last => dir(i),
+                _ if closed => dir(0),
+                _ => into,
+            };
+            let turn = into.dot(onward);
+            let (end, start) = if turn > -0.5 {
+                // The two edges meet: along the bisector, longer by 1/cos.
+                let half = (into + onward).normalized();
+                let side = half.rot90() / half.dot(onward).max(0.5);
+                let r = row(self, i, side);
+                (r, r)
+            } else {
+                (row(self, i, into.rot90()), row(self, i, onward.rot90()))
+            };
+            if let Some(b) = before {
+                for k in 0..3 {
+                    self.out.line_triangle([b[k], b[k + 1], end[k + 1]]);
+                    self.out.line_triangle([b[k], end[k + 1], end[k]]);
+                }
             }
-            for k in 2..(mesh.vertices.len() as u32).saturating_sub(base) {
-                mesh.add_triangle(base, base + k - 1, base + k);
-            }
-        }
-    }
-    if !mesh.is_empty() {
-        out.push(Shape::mesh(mesh));
-    }
-}
-
-/// A stroke along `path` with round caps, and (when `gap` > 0) a black gap
-/// of that width on each side, drawn first, so a stroke drawn later cuts
-/// cleanly through the ones below it.
-pub fn stroke(out: &mut Vec<Shape>, path: &[Pos2], width: f32, c: Color32, gap: f32) {
-    if path.len() < 2 {
-        return;
-    }
-    let ends = [path[0], path[path.len() - 1]];
-    if gap > 0.0 {
-        let w = width + 2.0 * gap;
-        out.push(Shape::line(path.to_vec(), Stroke::new(w, Color32::BLACK)));
-        for e in ends {
-            out.push(Shape::circle_filled(e, w / 2.0, Color32::BLACK));
-        }
-    }
-    out.push(Shape::line(path.to_vec(), Stroke::new(width, c)));
-    if width >= 2.0 {
-        for e in ends {
-            out.push(Shape::circle_filled(e, width / 2.0, c));
+            before = Some(start);
         }
     }
 }
 
-/// Drops points closer than `min_px` to the previously kept one, always
-/// keeping the ends, so a zoomed-out curve is not hundreds of points per pixel.
-pub fn thin(points: Vec<Pos2>, min_px: f32) -> Vec<Pos2> {
-    if points.len() <= 2 {
-        return points;
-    }
-    let last = points[points.len() - 1];
-    let mut out = vec![points[0]];
-    for &p in &points[1..points.len() - 1] {
-        if p.distance(*out.last().expect("not empty")) >= min_px {
-            out.push(p);
-        }
-    }
-    out.push(last);
-    out
-}
-
-/// The part of a convex polygon where `inside` is positive
-/// (Sutherland–Hodgman).
-fn clip_polygon<const N: usize>(
-    corners: &[[f64; N]],
-    inside: impl Fn([f64; N]) -> f64,
-) -> Vec<[f64; N]> {
-    let side: Vec<f64> = corners.iter().map(|&p| inside(p)).collect();
-    let mut out = Vec::with_capacity(corners.len() + 1);
-    for (i, &a) in corners.iter().enumerate() {
-        let next = (i + 1) % corners.len();
-        let (b, ca, cb) = (corners[next], side[i], side[next]);
-        if ca > 0.0 {
-            out.push(a);
-        }
-        if (ca > 0.0) != (cb > 0.0) {
-            out.push(between(a, b, ca / (ca - cb)));
-        }
-    }
-    out
-}
-
-fn between<const N: usize>(a: [f64; N], b: [f64; N], t: f64) -> [f64; N] {
-    std::array::from_fn(|k| a[k] + t * (b[k] - a[k]))
-}
-
-/// Cuts a polyline where `front` changes sign. Each piece says whether it is
-/// in front.
-pub fn split_line(
-    line: &[[f64; 2]],
-    front: impl Fn([f64; 2]) -> f64,
-) -> Vec<(bool, Vec<[f64; 2]>)> {
-    let mut out: Vec<(bool, Vec<[f64; 2]>)> = Vec::new();
-    let mut last: Option<([f64; 2], f64)> = None;
-    for &p in line {
-        let c = front(p);
-        match (last, out.last_mut()) {
-            (Some((_, b)), Some(piece)) if (b > 0.0) == (c > 0.0) => piece.1.push(p),
-            (Some((a, b)), Some(piece)) => {
-                let cut = between(a, p, b / (b - c));
-                piece.1.push(cut);
-                out.push((c > 0.0, vec![cut, p]));
-            }
-            _ => out.push((c > 0.0, vec![p])),
-        }
-        last = Some((p, c));
-    }
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_line_is_cut_where_it_goes_behind() {
-        let line = [[-2.0, 0.0], [-1.0, 0.0], [1.0, 0.0], [2.0, 0.0]];
-        let pieces = split_line(&line, |p| p[0]);
-        assert_eq!(
-            pieces,
-            [
-                (false, vec![[-2.0, 0.0], [-1.0, 0.0], [0.0, 0.0]]),
-                (true, vec![[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]),
-            ]
-        );
-        assert_eq!(split_line(&line, |_| 1.0).len(), 1);
-    }
+/// Lines drawn over the picture by egui, always in view.
+pub fn overlay(pr: &Projector, line: &[Point]) -> Vec<Vec<Vec2>> {
+    cut_line(line, |p| pr.clearance(p))
+        .into_iter()
+        .map(|piece| {
+            let place = |p: Point| {
+                let ([x, y], _) = pr.place(p);
+                vec2(x as f32, y as f32)
+            };
+            piece.into_iter().map(place).collect()
+        })
+        .collect()
 }

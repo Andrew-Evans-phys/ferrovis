@@ -23,20 +23,12 @@ impl Rgb {
     }
 }
 
-// Background
 pub const WHITE: Rgb = Rgb::hex(0xFFFFFF);
 
-// Okabe–Ito hues, lifted for a black background (published value in comments)
+// Okabe–Ito hues, lifted for a black background (published value in comments).
+// The colors of functions are in style.rs.
 pub const SKY: Rgb = Rgb::hex(0x7CC8F2); // sky blue #56B4E9
-pub const BLUISH_GREEN: Rgb = Rgb::hex(0x2FC79A); // bluish green #009E73
-pub const YELLOW: Rgb = Rgb::hex(0xF5EC6E); // yellow #F0E442
-pub const BLUE: Rgb = Rgb::hex(0x3A93D6); // blue #0072B2
 pub const VERMILLION: Rgb = Rgb::hex(0xE8743B); // vermillion #D55E00
-pub const REDDISH_PURPLE: Rgb = Rgb::hex(0xE09AC4); // reddish purple #CC79A7
-
-// Coordinate scaffolding
-/// Box edges.
-pub const GRID_GRAY: Rgb = Rgb::hex(0xAAAFBE);
 
 // Text (HEPmation)
 pub const TEXT: Rgb = Rgb::hex(0xE9EAF2);
