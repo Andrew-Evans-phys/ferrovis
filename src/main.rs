@@ -10,6 +10,7 @@ mod block;
 mod camera;
 mod change;
 mod command;
+mod density;
 mod document;
 mod draw;
 mod dual;
@@ -31,6 +32,7 @@ mod style;
 mod surface;
 mod terminal;
 mod vectors;
+mod waves;
 
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers, PointerButton, Rect, Sense};
 
@@ -57,6 +59,7 @@ const REDO: KeyboardShortcut =
 pub const RUN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Enter);
 const TERMINAL: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::J);
 const PANEL: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::B);
+const SCRIPT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::E);
 const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
 
 fn main() -> eframe::Result {
@@ -106,6 +109,8 @@ struct App {
     editor: Editor,
     /// Whether the editor and the terminal are shown, under the picture.
     tools: bool,
+    /// The scene that an example made, to tell whether you have changed it.
+    example: Option<Document>,
     /// Whether the panel on the right is shown.
     panel: bool,
     /// Close without asking.
@@ -185,6 +190,7 @@ impl Default for App {
             base: doc.clone(),
             editor: Editor::new(Runner::new(Shared::new(doc.clone()), false)),
             tools: false,
+            example: None,
             panel: true,
             quit: false,
             was_running: false,
@@ -279,7 +285,7 @@ impl eframe::App for App {
 
 impl App {
     fn show(&mut self, ui: &mut egui::Ui) {
-        self.hear_scripts(ui);
+        self.hear_scripts(ui.ctx());
         self.shortcuts(ui);
         egui::Panel::top("controls").show(ui, |ui| self.controls(ui));
         if self.panel {
@@ -367,7 +373,7 @@ impl App {
         self.refresh();
     }
 
-    fn hear_scripts(&mut self, ui: &egui::Ui) {
+    fn hear_scripts(&mut self, ctx: &egui::Context) {
         // First hear that it is done, then get what it did.
         for event in self.terminal.runner.events() {
             self.terminal.hear(&event);
@@ -381,11 +387,14 @@ impl App {
         if self.was_running && !running {
             // The commands for this were in the script.
             self.history.settle(&self.doc);
+            if self.editor.ran_example() {
+                self.example = Some(self.doc.clone());
+            }
         }
         self.was_running = running;
         if running {
             // Also if it only prints.
-            ui.ctx().request_repaint_after(Duration::from_millis(100));
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
 
@@ -543,6 +552,13 @@ impl App {
                 self.editor.load(None, text.into());
                 self.run_script(text.into());
             }
+            Next::Scene => {
+                // What still runs would go on changing it.
+                self.halt();
+                self.editor.load(None, files::as_script(&self.doc));
+                self.tools = true;
+                self.editor.focus = true;
+            }
             Next::Quit => self.quit = true,
         }
     }
@@ -610,6 +626,9 @@ impl App {
         }
         if ui.input_mut(|i| i.consume_shortcut(&TERMINAL)) {
             self.toggle_tools();
+        }
+        if ui.input_mut(|i| i.consume_shortcut(&SCRIPT)) {
+            self.ask_or_do(Next::Scene);
         }
         if self.tools && ui.input_mut(|i| i.consume_shortcut(&RUN)) {
             self.run_script(self.editor.text.clone());
@@ -727,6 +746,7 @@ impl App {
     /// Shows an example. It takes the place of what is shown: only you switch on
     /// both the function and the field, and then both stay.
     fn pick_function(&mut self, text: &str) {
+        self.leave_example();
         self.text = text.into();
         self.doc.auto_range = true;
         let v = &self.doc.vectors;
@@ -738,6 +758,7 @@ impl App {
     }
 
     fn pick_field(&mut self, text: [&str; 3]) {
+        self.leave_example();
         self.vector_text = text.map(String::from);
         // Its curl stays if that is what you are looking at.
         let v = &mut self.doc.vectors;
@@ -796,13 +817,55 @@ impl App {
     fn open(&mut self, name: &str) -> Result<(), String> {
         let folder = self.folder.clone().ok_or("There is no home folder")?;
         let doc = files::open(&folder, name)?;
+        self.show_scene(doc);
+        self.name = Some(name.into());
+        Ok(())
+    }
+
+    /// Puts a scene in the place of this one, as one step to undo.
+    fn show_scene(&mut self, doc: Document) {
         self.halt();
         self.settle();
         self.doc = doc;
-        self.name = Some(name.into());
         self.replaced();
         self.history.settle(&self.doc);
-        Ok(())
+    }
+
+    /// Shows an example that is a whole scene, seen from where you are.
+    fn pick_scene(&mut self, text: &str) {
+        let doc = files::read(text).expect("the examples are tested");
+        self.show_scene(Document {
+            camera: self.doc.camera,
+            ..doc
+        });
+        // Saving must not put it in place of the scene that was open.
+        self.name = None;
+        self.example = Some(self.doc.clone());
+    }
+
+    /// The next example is not to be seen with the shapes and the look of the last
+    /// one, unless you have made them yours.
+    fn leave_example(&mut self) {
+        let running = self.editor.runner.running() && self.editor.ran_example();
+        let as_it_was = self.example.as_ref().is_some_and(|e| {
+            *e == Document {
+                camera: e.camera,
+                t: e.t,
+                playing: e.playing,
+                selected: e.selected,
+                range: e.range,
+                ..self.doc.clone()
+            }
+        });
+        if running || as_it_was {
+            let camera = self.doc.camera;
+            self.show_scene(Document {
+                camera,
+                ..Document::default()
+            });
+            self.name = None;
+        }
+        self.example = None;
     }
 
     fn save_window(&mut self, ctx: &egui::Context) {
@@ -858,6 +921,11 @@ impl App {
             if ui.button("Save as…").clicked() {
                 self.saving = Some((File::Scene, String::new()));
             }
+            let script = egui::Button::new("Edit as script")
+                .shortcut_text(ui.ctx().format_shortcut(&SCRIPT));
+            if ui.add(script).clicked() {
+                self.ask_or_do(Next::Scene);
+            }
             ui.separator();
             let undo = egui::Button::new("Undo").shortcut_text(ui.ctx().format_shortcut(&UNDO));
             if ui.add_enabled(self.history.can_undo(), undo).clicked() {
@@ -906,6 +974,19 @@ impl App {
                 });
                 ui.separator();
                 ui.vertical(|ui| {
+                    for (about, scenes) in files::EXAMPLES {
+                        ui.weak(about);
+                        for (name, text) in scenes {
+                            if ui.selectable_label(false, *name).clicked() {
+                                self.pick_scene(text);
+                                ui.close();
+                            }
+                        }
+                        ui.add_space(6.0);
+                    }
+                });
+                ui.separator();
+                ui.vertical(|ui| {
                     ui.weak("Vector fields F");
                     let v = &self.doc.vectors;
                     let typed = v.on && v.source.is_typed();
@@ -936,7 +1017,8 @@ impl App {
         const HINT: &str = "x, y, z, t, r = distance from the origin, pi, e\n\
              + - * / ^, and 2x or x y for products\n\
              sin cos tan asin acos atan sinh cosh tanh exp ln log sqrt abs sign step gauss\n\
-             min(a, b) max mod atan2 pow";
+             min(a, b) max mod atan2 pow\n\
+             ylm(l, m) hydrogen(n, l, m, a)";
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             self.scene_menu(ui);
@@ -1078,6 +1160,7 @@ impl App {
             vectors: d.vectors,
             strength: self.strength,
             flow: self.flow,
+            times: moments(&self.content, &d.vectors),
         };
         let mesh = (self.picture).update(&view, size, ppp, &self.content, seconds);
         if self.picture.moving {
@@ -1290,6 +1373,134 @@ mod tests {
     }
 
     #[test]
+    fn example_scenes_show_something() {
+        for (name, text) in files::EXAMPLES.into_iter().flat_map(|e| e.1) {
+            let mut app = App {
+                name: Some("mine".into()),
+                ..Default::default()
+            };
+            app.doc.camera.yaw = 0.5;
+            let before = app.doc.clone();
+            app.pick_scene(text);
+            assert!(app.mistake().is_none() && app.name.is_none(), "{name}");
+            assert_eq!(app.doc.camera, before.camera);
+            let (d, times) = (&app.doc, moments(&app.content, &app.doc.vectors));
+            assert_eq!(d.playing, times.len() > 1, "{name}");
+            let f = |p, t| app.content.function.eval(p, t);
+            if d.style.density == style::Density::Points {
+                let plan = density::Plan::new(&d.parts, &d.style, times, f).unwrap();
+                for &t in times {
+                    // About as many as asked for.
+                    let share = plan.dots(|p| f(p, t)).len() as f64 / d.style.points as f64;
+                    assert!((0.3..2.0).contains(&share), "{name} at {t}: {share}");
+                }
+            }
+            app.undo();
+            assert_eq!(app.doc.f, before.f);
+        }
+    }
+
+    /// Whatever was there before, for a script to start from.
+    fn anything() -> Vec<Document> {
+        let mut field = Document::default();
+        field.show_only(false, true);
+        let texts = files::EXAMPLES.into_iter().flat_map(|e| e.1);
+        let scenes = texts.map(|(_, text)| files::read(text).unwrap());
+        let scripts = editor::EXAMPLES
+            .into_iter()
+            .map(|(_, text)| script::run_once(text, Document::default(), 100).unwrap());
+        scenes.chain(scripts).chain([field]).collect()
+    }
+
+    /// Without the names of the shapes, which are always new.
+    fn told(d: &Document) -> String {
+        files::write(&Document {
+            camera: Default::default(),
+            ..d.clone()
+        })
+    }
+
+    #[test]
+    fn example_scripts_do_the_same_after_anything() {
+        let before = anything();
+        for (name, text) in editor::EXAMPLES {
+            let end = |d: Document| told(&script::run_once(text, d, 100).unwrap());
+            let want = end(Document::default());
+            for d in &before {
+                assert_eq!(end(d.clone()), want, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn examples_do_not_mix() {
+        let ctx = egui::Context::default();
+        let mut app = App::default();
+        let fresh = |f: &str| Document {
+            f: f.into(),
+            ..Document::default()
+        };
+        let same = |a: &Document, b: &Document| {
+            let plain = |d: &Document| Document {
+                auto_range: true,
+                ..d.clone()
+            };
+            told(&plain(a)) == told(&plain(b))
+        };
+        // The scene goes, but not one that you have changed.
+        app.pick_scene(files::EXAMPLES[0].1[0].1);
+        app.pick_function("x y");
+        assert!(same(&app.doc, &fresh("x y")));
+        app.pick_scene(files::EXAMPLES[0].1[0].1);
+        app.doc.style.points = 5000;
+        app.pick_function("x y");
+        assert_eq!(app.doc.style.points, 5000);
+        // Of a running script nothing is left either.
+        app.pick_field(["1", "2", "3"]);
+        app.go_on(Next::Example(6));
+        for _ in 0..200 {
+            std::thread::sleep(Duration::from_millis(5));
+            app.hear_scripts(&ctx);
+            if app.doc.f.starts_with("hydrogen") {
+                break;
+            }
+        }
+        assert!(app.doc.f.starts_with("hydrogen(1") && app.doc.shows_function());
+        assert!(app.running());
+        app.pick_function("z");
+        assert!(!app.running());
+        assert!(same(&app.doc, &fresh("z")));
+    }
+
+    #[test]
+    fn a_scene_becomes_a_script() {
+        for mut d in anything() {
+            d.parts[0].shape.turn = 0.1234567;
+            let mut app = App::default();
+            app.show_scene(d);
+            // Unsaved work is asked about first.
+            app.editor.text = "let a = 1;".into();
+            app.ask_or_do(Next::Scene);
+            assert_eq!(app.editor.asking, Some(Next::Scene));
+            app.go_on(Next::Scene);
+            assert!(app.tools && app.editor.name.is_none() && !app.editor.modified());
+            // Running it anywhere gives the scene again, but for the rounding.
+            let text = app.editor.text.clone();
+            let again = script::run_once(&text, Document::default(), 0).unwrap();
+            assert_eq!(files::as_script(&again), text);
+            assert_eq!(text.matches("// ---- ").count(), 12, "every heading once");
+            // Nothing is left out: with round numbers it is the same file.
+            assert_eq!(told(&again), {
+                let rounded =
+                    script::run_once(&text, files::read(files::EXAMPLES[0].1[2].1).unwrap(), 0);
+                told(&rounded.unwrap())
+            });
+            assert!((again.parts[0].shape.turn - 0.1234567).abs() < 1e-5);
+            assert_eq!(again.camera.distance, app.doc.camera.distance);
+        }
+    }
+
+    #[test]
     fn undo_takes_back_a_whole_change() {
         let mut app = App::default();
         let (text, range) = (app.text.clone(), app.doc.range);
@@ -1453,6 +1664,13 @@ mod tests {
         assert!(!app.panel);
         key(&mut app, Key::B, Modifiers::COMMAND);
         assert!(app.panel);
+        // So can the scene become a script.
+        key(&mut app, Key::E, Modifiers::COMMAND);
+        assert_eq!(app.editor.text, files::as_script(&app.doc));
+        key(&mut app, Key::A, Modifiers::NONE);
+        assert!(app.editor.focused && app.tools);
+        app.terminal.focus = true;
+        key(&mut app, Key::A, Modifiers::NONE);
         // Ready to type at once, and again after each line.
         write(&mut app, "look.gl");
         key(&mut app, Key::Tab, Modifiers::NONE);

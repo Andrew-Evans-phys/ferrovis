@@ -10,7 +10,7 @@ use crate::document::Document;
 use crate::draw::solid;
 use crate::scene::{Op, Part};
 use crate::slicebox::{Preset, Solid};
-use crate::style::{PALETTES, Style};
+use crate::style::{Density, PALETTES, Style};
 use crate::vectors::{Drawn, Shown};
 
 /// Widths of sliders and menus.
@@ -259,6 +259,10 @@ pub fn appearance(ui: &mut Ui, d: &mut Document) {
         legend(ui, &[short(-d.range), "0".into(), short(d.range)]);
         control(ui, SETTINGS, "look.opacity", d);
     });
+    // The density is of f.
+    ui.add_enabled_ui(d.shows_function(), |ui| {
+        control(ui, SETTINGS, "look.density", d);
+    });
     more(ui, "more appearance", |ui| {
         ui.horizontal(|ui| {
             ui.label("Color range ±");
@@ -271,6 +275,13 @@ pub fn appearance(ui: &mut Ui, d: &mut Document) {
             control(ui, SETTINGS, &format!("look.{name}"), d);
         }
         ui.add_space(4.0);
+        if d.style.density != Density::Off {
+            ui.weak("Density");
+            for name in ["density_of", "points", "point_size", "point_opacity"] {
+                control(ui, SETTINGS, &format!("look.{name}"), d);
+            }
+            ui.add_space(4.0);
+        }
         ui.weak("Opacity");
         for name in ["fade", "contours", "hidden", "inner", "edges"] {
             control(ui, SETTINGS, &format!("look.{name}"), d);

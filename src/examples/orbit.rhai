@@ -1,6 +1,5 @@
 // A ball that circles a block and cuts into it.
-clear();
-add("Block");
+new_scene();
 let ball = add("Sphere");
 ball.op = "Subtract";
 ball.radius = 3;

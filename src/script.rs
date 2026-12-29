@@ -41,6 +41,10 @@ pub const FUNCTIONS: &[(&str, &str)] = &[
         "clear()",
         "Removes all shapes. Add one before the script waits or ends",
     ),
+    (
+        "new_scene()",
+        "Starts over: one block, and every setting as in a new scene. Only the camera stays",
+    ),
     ("reset_camera()", "Looks from where the app starts"),
     (
         "wait(0.5)",
@@ -825,6 +829,16 @@ fn engine(host: &Rc<RefCell<Host>>) -> Engine {
             let mut h = h.borrow_mut();
             h.doc.parts.clear();
             h.doc.selected = 0;
+        }),
+    );
+    e.register_fn(
+        "new_scene",
+        with!(h, move || {
+            let mut h = h.borrow_mut();
+            h.doc = Document {
+                camera: h.doc.camera,
+                ..Document::default()
+            };
         }),
     );
     e.register_fn(

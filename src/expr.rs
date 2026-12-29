@@ -9,6 +9,8 @@
 //! sign (`2x`, `x sin(y)`), then a leading minus, then `^` (right to left).
 //! So `-x^2` is −(x²) and `1/2x` is (1/2)·x.
 
+use crate::waves;
+
 /// A parsed function of x, y, z and t.
 #[derive(Debug, Clone)]
 pub struct Expr {
@@ -40,6 +42,10 @@ enum Op {
     /// Called by its place in [`UNARY`] or [`BINARY`].
     Unary(usize),
     Binary(usize),
+    /// Without its constant factor: l and m.
+    Harmonic(i32, i32),
+    /// The same: n, l, m and the Bohr radius.
+    Hydrogen(i32, i32, i32, f64),
 }
 
 const UNARY: [(&str, Unary); 22] = [
@@ -74,6 +80,9 @@ const BINARY: [(&str, Binary); 5] = [
     ("max", f64::max),
     ("pow", f64::powf),
 ];
+
+/// Of the point as a whole, with constants in brackets.
+const WAVES: [(&str, &str); 2] = [("ylm", "(l, m)"), ("hydrogen", "(n, l, m, a)")];
 
 /// The most values a program may keep waiting, and how deeply brackets may
 /// nest. Both are far beyond anything typed by hand.
@@ -126,6 +135,14 @@ impl Expr {
                     s[n] = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
                     n += 1;
                 }
+                Op::Harmonic(l, m) => {
+                    s[n] = waves::harmonic(l, m, p);
+                    n += 1;
+                }
+                Op::Hydrogen(a, l, m, size) => {
+                    s[n] = waves::hydrogen(a, l, m, size, p);
+                    n += 1;
+                }
                 Op::Neg => s[n - 1] = -s[n - 1],
                 Op::PowInt(k) => s[n - 1] = s[n - 1].powi(k),
                 Op::Unary(f) => s[n - 1] = UNARY[f].1(s[n - 1]),
@@ -155,7 +172,7 @@ impl Expr {
 /// How many values an operation takes off the stack; each puts one back.
 fn takes(op: &Op) -> usize {
     match op {
-        Op::Const(_) | Op::Var(_) | Op::Radius => 0,
+        Op::Const(_) | Op::Var(_) | Op::Radius | Op::Harmonic(..) | Op::Hydrogen(..) => 0,
         Op::Neg | Op::PowInt(_) | Op::Unary(_) => 1,
         Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Pow | Op::Binary(_) => 2,
     }
@@ -192,7 +209,9 @@ impl Token {
 }
 
 fn is_function(name: &str) -> bool {
-    UNARY.iter().any(|f| f.0 == name) || BINARY.iter().any(|f| f.0 == name)
+    UNARY.iter().any(|f| f.0 == name)
+        || BINARY.iter().any(|f| f.0 == name)
+        || WAVES.iter().any(|f| f.0 == name)
 }
 
 /// What a name on its own stands for.
@@ -405,6 +424,9 @@ impl Parser {
     }
 
     fn call(&mut self, name: &str) -> Result<(), ParseError> {
+        if let Some((_, usage)) = WAVES.iter().find(|f| f.0 == name) {
+            return self.wave(name, usage);
+        }
         let (op, two) = match UNARY.iter().position(|f| f.0 == name) {
             Some(i) => (Op::Unary(i), false),
             None => {
@@ -429,6 +451,70 @@ impl Parser {
         }
         self.close()?;
         self.emit(op);
+        Ok(())
+    }
+
+    /// `ylm` or `hydrogen`. What is in the brackets has to be constant.
+    fn wave(&mut self, name: &str, usage: &str) -> Result<(), ParseError> {
+        if !self.eat('(') {
+            return err(format!("Write {name}{usage}, with brackets"));
+        }
+        let start = self.ops.len();
+        let mut given = Vec::new();
+        loop {
+            self.sum()?;
+            match self.ops[start..] {
+                [Op::Const(c)] => given.push(c),
+                _ => return err(format!("In {name}{usage}, write only numbers")),
+            }
+            self.ops.truncate(start);
+            if !self.eat(',') {
+                break;
+            }
+        }
+        self.close()?;
+        let size = if name == "hydrogen" && given.len() == 4 {
+            given.pop()
+        } else {
+            None
+        };
+        if given.iter().any(|c| c.fract() != 0.0 || c.abs() > 100.0) {
+            return err(format!("In {name}{usage}, n, l and m are whole numbers"));
+        }
+        let whole: Vec<i32> = given.iter().map(|&c| c as i32).collect();
+        let most = waves::MOST;
+        let (op, l, m) = match (name, &whole[..]) {
+            ("ylm", &[l, m]) => {
+                if !(0..=most).contains(&l) {
+                    return err(format!("In {name}{usage}, l goes from 0 to {most}"));
+                }
+                (Op::Harmonic(l, m), l, m)
+            }
+            ("hydrogen", &[n, l, m]) => {
+                let a = size.unwrap_or(1.0);
+                if !(1..=most).contains(&n) {
+                    return err(format!("In {name}{usage}, n goes from 1 to {most}"));
+                }
+                if !(0..n).contains(&l) {
+                    return err(format!("With n = {n}, l goes from 0 to {}", n - 1));
+                }
+                if !(0.001..=1000.0).contains(&a) {
+                    return err("The Bohr radius a goes from 0.001 to 1000");
+                }
+                (Op::Hydrogen(n, l, m, a), l, m)
+            }
+            _ => return err(format!("Write {name}{usage}")),
+        };
+        if m.abs() > l {
+            return err(format!("With l = {l}, m goes from -{l} to {l}"));
+        }
+        let norm = match op {
+            Op::Hydrogen(n, l, m, a) => waves::hydrogen_norm(n, l, m, a),
+            _ => waves::harmonic_norm(l, m),
+        };
+        self.emit(op);
+        self.emit(Op::Const(norm));
+        self.emit(Op::Mul);
         Ok(())
     }
 
@@ -553,5 +639,39 @@ mod tests {
         // Undefined values come out as not finite, which the block leaves blank.
         assert!(!Expr::parse("sqrt(y)").unwrap().eval(P, T).is_finite());
         assert!(!Expr::parse("1/(x-x)").unwrap().eval(P, T).is_finite());
+    }
+
+    #[test]
+    fn harmonics_and_hydrogen() {
+        let p = [0.3, -0.4, 1.2];
+        let v = |text: &str| Expr::parse(text).unwrap().eval(p, 0.0);
+        let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-12, "{a} {b}");
+        near(v("ylm(1, 0)"), v("sqrt(3/(4pi)) z/r"));
+        near(v("ylm(2, -2)"), v("sqrt(15/pi)/2 x y/r^2"));
+        near(v("hydrogen(1, 0, 0)"), v("exp(-r)/sqrt(pi)"));
+        near(v("hydrogen(1, 0, 0, 1/2)"), v("exp(-2r) sqrt(8/pi)"));
+        near(v("2 YLM(1, 1)^2 + x"), 2.0 * v("ylm(1, 1)").powi(2) + 0.3);
+        let e = |text: &str| Expr::parse(text).unwrap_err().0;
+        assert_eq!(e("ylm(2, 3)"), "With l = 2, m goes from -2 to 2");
+        assert_eq!(e("hydrogen(2, 2, 0)"), "With n = 2, l goes from 0 to 1");
+        assert_eq!(e("ylm(x, 0)"), "In ylm(l, m), write only numbers");
+        for bad in [
+            "ylm",
+            "ylm()",
+            "ylm(1",
+            "ylm(1)",
+            "ylm(1, 0, 0)",
+            "ylm(1.5, 0)",
+            "ylm(99, 0)",
+            "ylm(-1, 0)",
+            "hydrogen(1, 0)",
+            "hydrogen(0, 0, 0)",
+            "hydrogen(1, 0, 0, 0)",
+            "hydrogen(1, 0, 0, 1, 1)",
+            "ylm(1/0, 0)",
+            "ylm(0/0, 0)",
+        ] {
+            assert!(Expr::parse(bad).is_err(), "{bad}");
+        }
     }
 }

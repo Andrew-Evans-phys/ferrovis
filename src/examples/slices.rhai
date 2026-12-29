@@ -1,4 +1,5 @@
 // One slice after the other through a field.
+new_scene();
 clear();
 let slice = add("Flat slice");
 slice.z = -6;

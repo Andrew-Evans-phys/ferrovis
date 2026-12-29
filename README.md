@@ -64,8 +64,12 @@ like this one, and remembers your variables: `let b = add("Sphere"); b.x = 3;`.
 
 ## Scripts
 
+**Edit as script** in the Scene menu, or Cmd+E, writes the scene on screen into a new
+script with all of its settings under headings, to go on from there in code. A script of your own
+that you have not saved is asked about first.
+
 The editor is beside the terminal. Cmd+Enter runs the script, a mistake is marked
-on its line, and what the script prints appears in the terminal. The Examples menu has six scripts to start from. Your own are
+on its line, and what the script prints appears in the terminal. The Examples menu has eight scripts to start from. Your own are
 kept in `Ferrovis/Scripts`, and the functions in them can be used in the terminal
 and in other scripts.
 
@@ -85,6 +89,9 @@ fn frame(t) {                            // on every frame, until you stop it
   time. Undo takes back the whole run.
 - Changes appear when the script waits or ends. If it fails, those that had not
   appeared yet are dropped.
+- `new_scene()` starts over with one block and every setting as in a new scene, so
+  that a script does the same whatever was there before. `clear()` removes only
+  the shapes.
 - A position can be a list: `ball.move_to([3, 0, 2], 1.5)`, `ball.at(p)`, or
   `ball.position = other.position`.
 - Only `frame` sees the variables of the script. Pass other functions what they
@@ -156,7 +163,7 @@ expect small errors where a function changes abruptly.
 
 ## Appearance
 
-The looks (River, Curvature, Solid, Wire, Cloud) are starting points. Each sets
+The looks (River, Curvature, Solid, Wire, Cloud, Density) are starting points. Each sets
 everything else under Appearance, where you can go on from there:
 
 - **Palette:** twelve, any of them reversed. The bar below it is the picture's
@@ -168,6 +175,25 @@ everything else under Appearance, where you can go on from there:
   surface clearer where the function is near zero.
 - **Contours:** their color, number and width.
 - **Glow:** strength of the bloom.
+- **Density** fills the shapes with `f`, see below.
+
+## Density
+
+**Density**, under Appearance, shows `f` throughout the shapes and not only on
+their surface. The look called Density switches it on and the surface off.
+
+- **Points:** the chance of a point is proportional to the strength of `f`
+  there, the way the electron in an atom is usually drawn.
+- **Fog:** evenly spread, more opaque where `f` is stronger. It is as thick as it
+  gets where the strongest tenth of `f` is.
+
+Under More, **By** chooses what counts as strength: the size of `f`, or its
+square. For a wave function choose the square, which is the probability. The color
+still shows the sign. The number of points, their size and their opacity are there
+too. In scripts: `look.density = "Points"`, `look.density_of = "Square of f"`,
+`look.points`, `look.point_size` and `look.point_opacity`.
+
+Cut the shapes to look inside. Flat slices have no inside, so they stay empty.
 
 ## What you can type
 
@@ -180,13 +206,21 @@ everything else under Appearance, where you can go on from there:
   sqrt cbrt abs sign step floor ceil round gauss`. `log` is base 10, `step(a)`
   is 1 from a = 0 up and 0 below, `gauss(a)` is exp(−a²).
 - **Two values:** `min max mod atan2 pow`.
+- **Spherical harmonics:** `ylm(l, m)`, the real ones: m > 0 goes with cos(mφ)
+  and m < 0 with sin(|m|φ). They depend only on the direction from the origin.
+- **Hydrogen:** `hydrogen(n, l, m, a)`, the wave function with Bohr radius `a`,
+  which is 1 if you leave it out. A state reaches out to about 2n²a, so with a
+  larger `n` choose a smaller `a`.
+
+The numbers in the last two have to be constants, with `l` and `n` up to 12.
 
 While the text has a mistake, the message says what is wrong and the last
 working function stays on screen. Undefined values (1/0, the square root of a
 negative) are left blank.
 
 To add an example, add a line to `EXAMPLES` in `src/field.rs` or
-`src/vectors.rs`.
+`src/vectors.rs`. Wave functions and harmonics are whole scenes in
+`src/examples/scenes`, listed in `src/files.rs`; a scene you saved will do.
 
 ## How it works
 
@@ -214,6 +248,10 @@ shapes -> surfaces, cut or blended -> washes + contours -> triangles -> GPU + bl
   and brightly where none is.
 - **Caching.** Moving the camera only projects again. Time and the function
   also repaint, and only a changed shape rebuilds the surface.
+- **Density.** Space is divided into cells, each with a fixed series of places at
+  increasing heights. A point is there while `f`, times a constant, is above its
+  height. So points keep their places while a shape moves, and come and go one by
+  one when `f` changes with time (`density.rs`).
 - **Bloom.** The picture is drawn offscreen. What is brighter than 27% is
   blurred at two sizes and added back. Pale lines on a dark wash glow, and the
   wash mostly doesn't.
@@ -230,6 +268,8 @@ shapes -> surfaces, cut or blended -> washes + contours -> triangles -> GPU + bl
 | `editor.rs`, `examples/` | the script editor and its examples | new |
 | `field.rs` | the examples, the value range | new |
 | `vectors.rs` | vector fields: arrows, streamlines, divergence, curl | new |
+| `density.rs` | f as points or fog | new |
+| `waves.rs` | spherical harmonics and hydrogen states | new |
 | `fade.rs` | lets arrows and streamlines come and go gradually (`TIME`) | new |
 | `style.rs` | palettes, looks and opacities | new; first two palettes from `curvature.rs`, `kerr.rs`, `river.rs` |
 | `block.rs` | paints the shapes | new; condensed from the scene functions |

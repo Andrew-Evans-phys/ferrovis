@@ -6,7 +6,7 @@
 //!
 //! 1. **Scene:** the triangles from [`crate::draw::Canvas`], drawn onto black
 //!    at full resolution. The washes come first and fill a depth buffer. Then
-//!    the lines are drawn twice: faintly where a wash is in front of them, and
+//!    the dots and the lines are drawn twice: faintly where a wash is in front of them, and
 //!    brightly where none is.
 //! 2. **Bright pass:** what is brighter than [`BLOOM_THRESHOLD`], at half
 //!    resolution.
@@ -38,6 +38,8 @@ const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Bytes per vertex: position (3 × f32) and two colors (4 × u8 each).
 const VERTEX_SIZE: usize = 20;
+/// Bytes per dot: 8 × f32 and a color.
+const DOT_SIZE: usize = 36;
 
 /// A pane's stage geometry, ready for the GPU: triangles whose positions are
 /// already in the pane's clip space (-1..1, y up; depth 1 near, 0 far).
@@ -46,6 +48,20 @@ pub struct StageMesh {
     vertices: Vec<u8>,
     washes: Vec<u32>,
     lines: Vec<u32>,
+    dots: Vec<u8>,
+}
+
+/// A round dot that faces the eye.
+pub struct StageDot {
+    pub at: [f32; 3],
+    /// Across and up, in clip space.
+    pub radius: [f32; 2],
+    /// The share of the radius over which it fades away.
+    pub rim: f32,
+    /// In view, and behind a wash.
+    pub alpha: [f32; 2],
+    /// Opaque.
+    pub color: Color32,
 }
 
 impl StageMesh {
@@ -58,6 +74,16 @@ impl StageMesh {
         self.vertices.extend_from_slice(&seen.to_array());
         self.vertices.extend_from_slice(&hidden.to_array());
         index
+    }
+
+    /// Dots go over the washes and under the lines, in the order they are added.
+    pub fn dot(&mut self, d: &StageDot) {
+        let [x, y, z] = d.at;
+        let ([w, h], [seen, hidden]) = (d.radius, d.alpha);
+        for v in [x, y, z, w, h, d.rim, seen, hidden] {
+            self.dots.extend_from_slice(&v.to_ne_bytes());
+        }
+        self.dots.extend_from_slice(&d.color.to_array());
     }
 
     /// Of washes only the nearest shows.
@@ -141,6 +167,8 @@ pub struct StageRenderer {
     wash: wgpu::RenderPipeline,
     hidden: wgpu::RenderPipeline,
     seen: wgpu::RenderPipeline,
+    /// Behind a wash, and in view.
+    dots: [wgpu::RenderPipeline; 2],
     bright: wgpu::RenderPipeline,
     blur: wgpu::RenderPipeline,
     copy: wgpu::RenderPipeline,
@@ -161,8 +189,9 @@ struct Targets {
     composite_params: wgpu::Buffer,
     vertices: Option<wgpu::Buffer>,
     indices: Option<wgpu::Buffer>,
-    /// Indices of washes, then of lines.
-    counts: [u32; 2],
+    dots: Option<wgpu::Buffer>,
+    /// Indices of washes, then of lines, and the dots.
+    counts: [u32; 3],
     /// The mesh now in the buffers.
     uploaded: Option<Arc<StageMesh>>,
     /// Whether there was bloom when the textures were last rendered with.
@@ -315,6 +344,25 @@ impl StageRenderer {
         let wash = scene("block_wash", "vs_seen", None, Greater, true);
         let hidden = scene("block_hidden", "vs_hidden", lines, Less, false);
         let seen = scene("block_seen", "vs_seen", lines, GreaterEqual, false);
+        let dot_layout = wgpu::VertexBufferLayout {
+            array_stride: DOT_SIZE as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![
+                0 => Float32x3, 1 => Float32x2, 2 => Float32, 3 => Float32x2, 4 => Unorm8x4
+            ],
+        };
+        let dots = [("vs_dot_hidden", Less), ("vs_dot_seen", GreaterEqual)].map(|(vs, compare)| {
+            pipeline(
+                "block_dots",
+                &scene_layout,
+                vs,
+                &[Some(dot_layout.clone())],
+                "fs_dot",
+                HDR,
+                lines,
+                Some((compare, false)),
+            )
+        });
         let post = |label, fs| pipeline(label, &post_layout, "vs_full", &[], fs, HDR, None, None);
         let bright = post("block_bright", "fs_bright");
         let blur = post("block_blur", "fs_blur");
@@ -340,6 +388,7 @@ impl StageRenderer {
             wash,
             hidden,
             seen,
+            dots,
             bright,
             blur,
             copy,
@@ -402,7 +451,15 @@ impl StageRenderer {
                 &indices,
                 wgpu::BufferUsages::INDEX,
             );
-            t.counts = [&call.mesh.washes, &call.mesh.lines].map(|i| i.len() as u32);
+            upload(
+                device,
+                queue,
+                &mut t.dots,
+                &call.mesh.dots,
+                wgpu::BufferUsages::VERTEX,
+            );
+            let [washes, lines] = [&call.mesh.washes, &call.mesh.lines].map(|i| i.len() as u32);
+            t.counts = [washes, lines, (call.mesh.dots.len() / DOT_SIZE) as u32];
         }
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -410,12 +467,23 @@ impl StageRenderer {
         });
         {
             let mut pass = begin(&mut encoder, &t.scene, Some(&t.depth), "block_scene");
-            let [washes, lines] = t.counts;
+            let [washes, lines, dots] = t.counts;
             if let (Some(v), Some(i)) = (&t.vertices, &t.indices) {
                 pass.set_vertex_buffer(0, v.slice(..));
                 pass.set_index_buffer(i.slice(..), wgpu::IndexFormat::Uint32);
                 pass.set_pipeline(&self.wash);
                 pass.draw_indexed(0..washes, 0, 0..1);
+            }
+            if let Some(d) = &t.dots {
+                pass.set_vertex_buffer(0, d.slice(..));
+                for pipeline in &self.dots {
+                    pass.set_pipeline(pipeline);
+                    pass.draw(0..6, 0..dots);
+                }
+            }
+            if let (Some(v), Some(i)) = (&t.vertices, &t.indices) {
+                pass.set_vertex_buffer(0, v.slice(..));
+                pass.set_index_buffer(i.slice(..), wgpu::IndexFormat::Uint32);
                 for pipeline in [&self.hidden, &self.seen] {
                     pass.set_pipeline(pipeline);
                     pass.draw_indexed(washes..washes + lines, 0, 0..1);
@@ -564,7 +632,8 @@ impl StageRenderer {
             composite_params,
             vertices: None,
             indices: None,
-            counts: [0; 2],
+            dots: None,
+            counts: [0; 3],
             uploaded: None,
             rendered_bloom: None,
         }
