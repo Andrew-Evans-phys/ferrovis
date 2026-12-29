@@ -57,10 +57,13 @@ pub const FUNCTIONS: &[(&str, &str)] = &[
 
 /// What a shape can do: `s2.remove()`.
 pub const METHODS: &[(&str, &str)] = &[
-    ("at(3, 0, 2)", "Puts it there. Gives the shape back"),
+    (
+        "at(3, 0, 2)",
+        "Puts it there. Gives the shape back. Also takes a list: at([3, 0, 2])",
+    ),
     (
         "move_to(3, 0, 2, 1.5)",
-        "Moves there smoothly in 1.5 seconds",
+        "Moves there smoothly in 1.5 seconds. Also takes a list: move_to([3, 0, 2], 1.5)",
     ),
     (
         "glide(#{ radius: 2, z: 1 }, 1.5)",
@@ -72,6 +75,12 @@ pub const METHODS: &[(&str, &str)] = &[
     ("move_up()", "One place up in the list"),
     ("move_down()", "One place down in the list"),
 ];
+
+/// The x, y and z of a shape together, for scripts only.
+pub const POSITION: (&str, &str) = (
+    "position",
+    "Where a shape is, as a list: s1.position = [3, 0, 2], or s1.position = s2.position",
+);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -521,6 +530,10 @@ impl Host {
             }
             Target::Shape(id) => {
                 let part = &self.doc.parts[self.place(id)?];
+                if name == POSITION.0 {
+                    let list: Array = part.shape.center.iter().map(|c| (*c).into()).collect();
+                    return Ok(list.into());
+                }
                 let s = known(SHAPE, name)?;
                 Ok(to_script(s.kind, (s.get)(part)))
             }
@@ -528,6 +541,19 @@ impl Host {
     }
 
     fn put(&mut self, target: Target, name: &str, v: &Dynamic) -> Result<()> {
+        if matches!(target, Target::Shape(_)) && name == POSITION.0 {
+            let list = v.clone().try_cast::<Array>().unwrap_or_default();
+            // All of it or nothing.
+            let before = self.doc.parts.clone();
+            let all = point(&list)?;
+            let done = all
+                .iter()
+                .try_for_each(|(name, v)| self.put(target, name, v));
+            if done.is_err() {
+                self.doc.parts = before;
+            }
+            return done;
+        }
         let v = from_script(v)?;
         match target {
             Target::Group(group) => {
@@ -565,6 +591,14 @@ fn from_script(v: &Dynamic) -> Result<Value> {
     }
 }
 
+/// The three numbers of a position, by the names of their settings.
+fn point(list: &Array) -> Result<[(&'static str, Dynamic); 3]> {
+    let [x, y, z] = &list[..] else {
+        return Err("A position is a list of three numbers, as in [3, 0, 2]".into());
+    };
+    Ok([("x", x.clone()), ("y", y.clone()), ("z", z.clone())])
+}
+
 fn number(v: &Dynamic) -> Result<f64> {
     let x = v.as_float().or_else(|_| v.as_int().map(|i| i as FLOAT));
     x.map_err(|_| "This has to be a number".into())
@@ -588,7 +622,14 @@ fn glide(host: &Rc<RefCell<Host>>, target: Target, to: &Map, seconds: &Dynamic) 
     {
         let mut h = host.borrow_mut();
         let before = h.doc.clone();
-        for (name, to) in to {
+        let mut all = to.clone();
+        if matches!(target, Target::Shape(_))
+            && let Some(list) = all.remove(POSITION.0)
+        {
+            let list = list.try_cast::<Array>().unwrap_or_default();
+            all.extend(point(&list)?.map(|(name, v)| (name.into(), v)));
+        }
+        for (name, to) in &all {
             let from = number(&h.get(target, name)?)
                 .map_err(|_| format!("{name} is not a number, so it can't glide"))?;
             let to = number(to)?;
@@ -829,6 +870,21 @@ fn engine(host: &Rc<RefCell<Host>>) -> Engine {
             Ok(s)
         }),
     );
+    e.register_fn(
+        "at",
+        with!(h, move |s: Shape, to: Array| -> Result<Shape> {
+            h.borrow_mut()
+                .put(Target::Shape(s.0), POSITION.0, &to.into())?;
+            Ok(s)
+        }),
+    );
+    e.register_fn(
+        "move_to",
+        with!(h, move |s: Shape, to: Array, seconds: Dynamic| {
+            let to = point(&to)?.map(|(name, v)| (name.into(), v));
+            glide(&h, Target::Shape(s.0), &to.into_iter().collect(), &seconds)
+        }),
+    );
     e.register_fn("==", |a: Shape, b: Shape| a.0 == b.0);
     e.register_fn("!=", |a: Shape, b: Shape| a.0 != b.0);
 
@@ -933,6 +989,37 @@ mod tests {
             ([2.0, 0.0, -2.0], 1.0)
         );
         assert_eq!(d.parts[0].shape.half[0], 2.0);
+    }
+
+    #[test]
+    fn positions_as_lists() {
+        let d = once(
+            "let b = add(\"Sphere\"); let p = [3, 0, -2.5]; b.move_to(p, 1);
+             if b.position != [3.0, 0.0, -2.5] { throw b.position; }
+             let c = b.copy(); c.position = [1, 2, 3]; c.position[1] = 5;
+             c.position[0] += 1; add(\"Block\").at(c.position);
+             s1.glide(#{ position: b.position, size_x: 2 }, 0.5);",
+        );
+        let at: Vec<_> = d.parts.iter().map(|p| p.shape.center).collect();
+        let (b, c) = ([3.0, 0.0, -2.5], [2.0, 5.0, 3.0]);
+        assert_eq!(at, [b, b, c, c]);
+        assert_eq!(d.parts[0].shape.half[0], 1.0);
+        for text in [
+            "s1.position = [1, 2];",
+            "s1.position = 3;",
+            "s1.move_to([1, 2, 3, 4], 1);",
+            "s1.at([]);",
+        ] {
+            assert!(trouble(text).text.contains("three numbers"), "{text}");
+        }
+        assert!(
+            trouble("s1.position = [1, 2, \"a\"];")
+                .text
+                .contains("number")
+        );
+        // One that can't be reached changes nothing.
+        let d = once("try { s1.position = [1, 2, 999]; } catch { }");
+        assert_eq!(d.parts[0].shape.center, [0.0; 3]);
     }
 
     /// A saved scene is a script.

@@ -5,7 +5,7 @@ use crate::camera::Camera;
 use crate::scene::Part;
 use crate::slicebox::Preset;
 use crate::style::Style;
-use crate::vectors::{self, Vectors};
+use crate::vectors::{self, Shown, Vectors};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Document {
@@ -47,6 +47,28 @@ impl Default for Document {
 }
 
 impl Document {
+    /// Whether the surface shows f. It does without a vector field.
+    pub fn shows_function(&self) -> bool {
+        !self.vectors.on || self.vectors.shown == Shown::Function
+    }
+
+    /// Switches f and the vector field. Without either there would be nothing
+    /// to see, so then the one that was off comes on.
+    pub fn show_only(&mut self, function: bool, field: bool) {
+        let v = &mut self.vectors;
+        if function && matches!(v.shown, Shown::Strength | Shown::Divergence | Shown::Curl) {
+            // Another quantity has another range.
+            self.auto_range = true;
+        }
+        let was_field = v.on;
+        v.on = field || (!function && !was_field);
+        if function || !v.on {
+            v.shown = Shown::Function;
+        } else if v.shown == Shown::Function {
+            v.shown = Shown::Nothing;
+        }
+    }
+
     /// Takes over what undo leaves alone: where you look from, the clock and
     /// the selection.
     fn keep_view(&mut self, of: &Document) {

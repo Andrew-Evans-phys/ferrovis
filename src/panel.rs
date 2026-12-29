@@ -3,7 +3,7 @@
 //!
 //! Labels, limits and help come from the settings in `command.rs`.
 
-use eframe::egui::{self, DragValue, Mesh, RichText, Sense, Shape, Slider, Ui, vec2};
+use eframe::egui::{self, DragValue, Mesh, Sense, Shape, Slider, Ui, vec2};
 
 use crate::command::{Action, Kind, MOST, SETTINGS, SHAPE, Setting, Value, find};
 use crate::document::Document;
@@ -205,12 +205,23 @@ fn numbers(ui: &mut Ui, part: &mut Part) {
     });
 }
 
+/// Switches for the function and the vector field: one of them or both.
+pub fn shown(ui: &mut Ui, d: &mut Document) {
+    let (mut function, mut field) = (d.shows_function(), d.vectors.on);
+    ui.horizontal(|ui| {
+        let a = ui.checkbox(&mut function, "Function");
+        let b = ui.checkbox(&mut field, "Vector field");
+        let a = a.on_hover_text("Color the surface by f");
+        let b = b.on_hover_text("Draw arrows or streamlines, also together with the function");
+        if a.changed() || b.changed() {
+            d.show_only(function, field);
+        }
+    });
+}
+
 /// How the vector field is drawn. `max` is its full strength.
 pub fn vectors(ui: &mut Ui, d: &mut Document, max: f64) {
-    ui.checkbox(&mut d.vectors.on, RichText::new("Vector field").heading());
-    if !d.vectors.on {
-        return;
-    }
+    ui.heading("Vector field");
     buttons(ui, SETTINGS, "vectors.source", d);
     for name in ["vectors.inside", "vectors.surface", "vectors.color"] {
         control(ui, SETTINGS, name, d);
@@ -399,7 +410,9 @@ mod tests {
         let mut on = start.clone();
         on.vectors.on = true;
         let fields = click_everywhere(&on, |ui, d| vectors(ui, d, 1.0));
-        assert!(any(&fields, |d| !d.vectors.on));
+        let switched = click_everywhere(&on, shown);
+        assert!(any(&switched, |d| !d.vectors.on));
+        assert!(any(&switched, |d| d.vectors.on && !d.shows_function()));
         assert!(any(&fields, |d| d.vectors.source == Source::Gradient));
         assert!(any(&fields, |d| d.vectors.surface.is_some()));
         assert!(any(&fields, |d| d.vectors.shown == Shown::Strength));

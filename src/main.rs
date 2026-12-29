@@ -254,9 +254,13 @@ impl App {
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.add_space(6.0);
-                    panel::shapes(ui, &mut self.doc);
+                    panel::shown(ui, &mut self.doc);
                     ui.separator();
-                    panel::vectors(ui, &mut self.doc, self.strength.max);
+                    panel::shapes(ui, &mut self.doc);
+                    if self.doc.vectors.on {
+                        ui.separator();
+                        panel::vectors(ui, &mut self.doc, self.strength.max);
+                    }
                     ui.separator();
                     panel::appearance(ui, &mut self.doc);
                     ui.add_space(8.0);
@@ -670,21 +674,25 @@ impl App {
         self.made_from = Some(now);
     }
 
+    /// Shows an example. It takes the place of what is shown: only you switch on
+    /// both the function and the field, and then both stay.
     fn pick_function(&mut self, text: &str) {
         self.text = text.into();
         self.doc.auto_range = true;
-        // To see it.
-        let v = &mut self.doc.vectors;
-        if v.source == Source::Typed {
-            v.shown = Shown::Function;
+        let v = &self.doc.vectors;
+        // The gradient alone shows f too, in its way.
+        if v.on && v.source == Source::Typed && !self.doc.shows_function() {
+            self.doc.show_only(true, false);
         }
         self.text_changed();
     }
 
     fn pick_field(&mut self, text: [&str; 3]) {
         self.vector_text = text.map(String::from);
-        let v = &mut self.doc.vectors;
-        (v.on, v.source) = (true, Source::Typed);
+        if !self.doc.vectors.on {
+            self.doc.show_only(false, true);
+        }
+        self.doc.vectors.source = Source::Typed;
         (0..3).for_each(|k| self.vector_changed(k));
     }
 
@@ -1109,12 +1117,38 @@ mod tests {
     #[test]
     fn examples_show_what_was_picked() {
         let mut app = App::default();
-        app.pick_field(vectors::EXAMPLES[2].1);
-        assert!(app.doc.vectors.on && app.mistake().is_none());
-        assert_eq!(app.doc.vectors.shown, Shown::Nothing);
-        app.pick_function(EXAMPLES[3].1);
-        assert_eq!(app.doc.vectors.shown, Shown::Function);
-        assert!(app.doc.vectors.on && app.mistake().is_none());
+        let shown = |app: &App| (app.doc.shows_function(), app.doc.vectors.on);
+        let (f, field) = (EXAMPLES[3].1, vectors::EXAMPLES[2].1);
+        // One takes the place of the other, however often.
+        for _ in 0..3 {
+            app.pick_field(field);
+            assert_eq!(shown(&app), (false, true));
+            app.pick_function(f);
+            assert_eq!(shown(&app), (true, false));
+        }
+        // Both only if you say so, and then both stay.
+        app.doc.show_only(true, true);
+        app.pick_field(field);
+        app.pick_function(f);
+        assert_eq!(shown(&app), (true, true));
+        // The gradient follows f, alone or with it.
+        app.doc.vectors.source = Source::Gradient;
+        app.pick_function(EXAMPLES[1].1);
+        assert_eq!(shown(&app), (true, true));
+        app.doc.show_only(false, true);
+        app.pick_function(f);
+        assert_eq!(shown(&app), (false, true));
+        assert_eq!(app.doc.vectors.source, Source::Gradient);
+        // Never neither.
+        app.doc.show_only(false, false);
+        assert_eq!(shown(&app), (true, false));
+        app.doc.show_only(false, false);
+        assert_eq!(shown(&app), (false, true));
+        // A color for the strength is yours too.
+        app.doc.vectors.shown = Shown::Strength;
+        app.pick_field(field);
+        assert_eq!(app.doc.vectors.shown, Shown::Strength);
+        assert!(app.mistake().is_none());
     }
 
     #[test]

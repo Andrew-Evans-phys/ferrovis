@@ -71,7 +71,8 @@ impl Default for Vectors {
         Vectors {
             on: false,
             source: Source::Typed,
-            shown: Shown::Nothing,
+            // Turning the field on adds it to f.
+            shown: Shown::Function,
             inside: Some(Drawn::Arrows),
             surface: None,
             spacing: 1.5,
