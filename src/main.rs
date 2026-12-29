@@ -132,6 +132,8 @@ struct App {
     edit: u64,
     /// The range of the vector field's strength.
     strength: Scale,
+    /// What is shown but 0 everywhere, so that you don't wonder.
+    zero: Option<&'static str>,
     /// The clock of the pulses on streamlines.
     flow: f64,
 
@@ -172,6 +174,7 @@ impl Default for App {
             made_from: None,
             edit: 0,
             strength: Scale { max: 1.0 },
+            zero: None,
             flow: 0.0,
             folder: files::folder(),
             name: None,
@@ -225,6 +228,25 @@ fn strength(c: &Content, v: &Vectors) -> Scale {
         ..*v
     };
     Scale::measure(&|p, t| c.scalar(&v, p, t), 5.0, moments(c, &v))
+}
+
+/// Says so if what is shown is 0 (almost) everywhere.
+fn zero(c: &Content, v: &Vectors) -> Option<&'static str> {
+    let vanishes = |shown| {
+        let v = Vectors { shown, ..*v };
+        // The scale of nothing but zeros is 1.
+        let some = |p, t| if c.scalar(&v, p, t) == 0.0 { 0.0 } else { 2.0 };
+        Scale::measure(&some, 5.0, moments(c, &v)).max == 1.0
+    };
+    match v.shown {
+        _ if !v.on => None,
+        _ if v.source == Source::Curl && vanishes(Shown::Strength) => {
+            Some("The curl is 0 everywhere")
+        }
+        Shown::Divergence if vanishes(v.shown) => Some("The divergence is 0 everywhere"),
+        Shown::Curl if vanishes(v.shown) => Some("The curl is 0 everywhere"),
+        _ => None,
+    }
 }
 
 /// When to measure. A function of time is sampled at a few uneven moments,
@@ -671,6 +693,7 @@ impl App {
             d.range = measure(&self.content, v).max;
         }
         self.strength = strength(&self.content, v);
+        self.zero = zero(&self.content, v);
         self.made_from = Some(now);
     }
 
@@ -681,7 +704,7 @@ impl App {
         self.doc.auto_range = true;
         let v = &self.doc.vectors;
         // The gradient alone shows f too, in its way.
-        if v.on && v.source == Source::Typed && !self.doc.shows_function() {
+        if v.on && v.source.is_typed() && !self.doc.shows_function() {
             self.doc.show_only(true, false);
         }
         self.text_changed();
@@ -689,10 +712,14 @@ impl App {
 
     fn pick_field(&mut self, text: [&str; 3]) {
         self.vector_text = text.map(String::from);
-        if !self.doc.vectors.on {
+        // Its curl stays if that is what you are looking at.
+        let v = &mut self.doc.vectors;
+        if !v.on || v.source == Source::Gradient {
+            v.source = Source::Typed;
+        }
+        if !v.on {
             self.doc.show_only(false, true);
         }
-        self.doc.vectors.source = Source::Typed;
         (0..3).for_each(|k| self.vector_changed(k));
     }
 
@@ -854,7 +881,7 @@ impl App {
                 ui.vertical(|ui| {
                     ui.weak("Vector fields F");
                     let v = &self.doc.vectors;
-                    let typed = v.on && v.source == Source::Typed;
+                    let typed = v.on && v.source.is_typed();
                     for (name, text) in vectors::EXAMPLES {
                         let now = typed && self.vector_text == text;
                         if ui.selectable_label(now, name).clicked() {
@@ -924,7 +951,7 @@ impl App {
             }
         });
         let v = &self.doc.vectors;
-        if v.on && v.source == Source::Typed {
+        if v.on && v.source.is_typed() {
             ui.horizontal(|ui| {
                 ui.label("F =");
                 let width = ui.available_width() / 3.0 - 28.0;
@@ -946,7 +973,7 @@ impl App {
     /// What is wrong with the text, if anything.
     fn mistake(&self) -> Option<&String> {
         let v = &self.doc.vectors;
-        let typed = v.on && v.source == Source::Typed;
+        let typed = v.on && v.source.is_typed();
         let mut errors = self.vector_errors.iter().flatten();
         self.error.as_ref().or(errors.next().filter(|_| typed))
     }
@@ -1047,6 +1074,9 @@ impl App {
             painter.text(corner, egui::Align2::LEFT_TOP, text, font, color);
             *left -= passed;
             ui.ctx().request_repaint();
+        } else if let Some(text) = self.zero {
+            let color = ui.visuals().weak_text_color();
+            painter.text(corner, egui::Align2::LEFT_TOP, text, font, color);
         }
         self.note.take_if(|(_, left)| *left <= 0.0);
     }
@@ -1112,6 +1142,31 @@ mod tests {
         app.doc.vectors.on = false;
         app.refresh();
         assert_ne!(app.doc.range, 5.0);
+    }
+
+    #[test]
+    fn curl_of_the_examples() {
+        let mut app = App::default();
+        app.pick_field(["x", "y", "z"]);
+        assert_eq!(app.zero, None);
+        app.doc.vectors.source = Source::Curl;
+        app.refresh();
+        assert_eq!(app.zero, Some("The curl is 0 everywhere"));
+        // The next example shows its curl too, and mistakes in it count.
+        app.pick_field(["-y", "x", "0"]);
+        assert_eq!(app.doc.vectors.source, Source::Curl);
+        assert_eq!((app.zero, app.strength.max.round()), (None, 2.0));
+        app.vector_text[0] = "sin(".into();
+        app.vector_changed(0);
+        assert!(app.mistake().is_some());
+        app.pick_field(["-y", "x", "0"]);
+        app.doc.vectors.shown = Shown::Divergence;
+        app.refresh();
+        assert_eq!(app.zero, Some("The divergence is 0 everywhere"));
+        // Not after the gradient, which has nothing to do with it.
+        app.doc.vectors.source = Source::Gradient;
+        app.pick_field(["x", "0", "0"]);
+        assert_eq!(app.doc.vectors.source, Source::Typed);
     }
 
     #[test]

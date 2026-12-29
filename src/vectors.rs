@@ -16,6 +16,24 @@ pub enum Source {
     Typed,
     /// The gradient of f.
     Gradient,
+    /// The curl of the typed components.
+    Curl,
+}
+
+impl Source {
+    /// Whether it comes from the typed components.
+    pub fn is_typed(self) -> bool {
+        self != Source::Gradient
+    }
+
+    /// The field whose divergence and curl can be shown. For the curl that is
+    /// the field it is the curl of: its own divergence is always 0.
+    fn base(self) -> Source {
+        match self {
+            Source::Curl => Source::Typed,
+            other => other,
+        }
+    }
 }
 
 /// What the surface's colors and contours show.
@@ -94,7 +112,7 @@ impl Vectors {
 }
 
 /// Fields to pick from: a name and the three components.
-pub const EXAMPLES: [(&str, [&str; 3]); 6] = [
+pub const EXAMPLES: [(&str, [&str; 3]); 7] = [
     ("Vortex", ["-y", "x", "0"]),
     ("Helix", ["-y", "x", "3"]),
     (
@@ -110,6 +128,7 @@ pub const EXAMPLES: [(&str, [&str; 3]); 6] = [
         "Lorenz",
         ["10(y - x)", "x(3 - 3z) - y", "3x y - 8/3 (z + 25/3)"],
     ),
+    ("Sources", ["sin(x)", "sin(y)", "sin(z)"]),
     ("Light wave", ["cos(z - 2t)", "sin(z - 2t)", "0"]),
 ];
 
@@ -124,33 +143,35 @@ impl Content {
         match source {
             Source::Typed => std::array::from_fn(|k| self.typed[k].eval(p, t)),
             Source::Gradient => slopes(p, 1e-4, |q| [self.function.eval(q, t)]).map(|[d]| d),
+            Source::Curl => curl(self.change(Source::Typed, p, t)),
         }
     }
 
     /// What the surface shows.
     pub fn scalar(&self, v: &Vectors, p: Point, t: f64) -> f64 {
         let shown = if v.on { v.shown } else { Shown::Function };
-        // [k][i]: how component i changes along axis k. The step is wider than
-        // the gradient's own, or its rounding errors would show.
-        let change = || slopes(p, 1e-3, |q| self.vector(v.source, q, t));
+        let change = || self.change(v.source.base(), p, t);
         match shown {
             Shown::Nothing => 0.0,
             Shown::Function => self.function.eval(p, t),
             Shown::Strength => length(self.vector(v.source, p, t)),
             Shown::Divergence => {
                 let d = change();
-                d[0][0] + d[1][1] + d[2][2]
+                clean(d[0][0] + d[1][1] + d[2][2], &d)
             }
-            Shown::Curl => {
-                let d = change();
-                length([d[1][2] - d[2][1], d[2][0] - d[0][2], d[0][1] - d[1][0]])
-            }
+            Shown::Curl => length(curl(change())),
         }
+    }
+
+    /// [k][i]: how component i changes along axis k. The step is wider than the
+    /// gradient's own, or its rounding errors would show.
+    fn change(&self, source: Source, p: Point, t: f64) -> [Point; 3] {
+        slopes(p, 1e-3, |q| self.vector(source, q, t))
     }
 
     pub fn uses_time(&self, v: &Vectors) -> bool {
         self.function.uses_time()
-            || v.on && v.source == Source::Typed && self.typed.iter().any(Expr::uses_time)
+            || v.on && v.source.is_typed() && self.typed.iter().any(Expr::uses_time)
     }
 }
 
@@ -163,6 +184,21 @@ fn slopes<const N: usize>(p: Point, h: f64, f: impl Fn(Point) -> [f64; N]) -> [[
         let (fa, fb) = (f(a), f(b));
         std::array::from_fn(|i| (fb[i] - fa[i]) / (2.0 * h))
     })
+}
+
+fn curl(d: [Point; 3]) -> Point {
+    [
+        clean(d[1][2] - d[2][1], &d),
+        clean(d[2][0] - d[0][2], &d),
+        clean(d[0][1] - d[1][0], &d),
+    ]
+}
+
+/// 0 instead of what is left of terms that cancel. Scaled up, those rounding
+/// errors would look like a field.
+fn clean(sum: f64, terms: &[Point; 3]) -> f64 {
+    let size: f64 = terms.iter().flatten().map(|x| x.abs()).sum();
+    if sum.abs() <= 1e-5 * size { 0.0 } else { sum }
 }
 
 fn length(v: Point) -> f64 {
@@ -657,7 +693,34 @@ mod tests {
         v.shown = Shown::Divergence;
         assert!((c.scalar(&v, p, 0.0) - 2.0 * y).abs() < 1e-3);
         v.shown = Shown::Curl;
-        assert!(c.scalar(&v, p, 0.0).abs() < 1e-3);
+        assert_eq!(c.scalar(&v, p, 0.0), 0.0);
+
+        // The curl as a field, colored by what it is the curl of.
+        let want = [-y * y, -x.cos(), -x];
+        let got = c.vector(Source::Curl, p, 0.0);
+        assert!((0..3).all(|k| (got[k] - want[k]).abs() < 1e-5), "{got:?}");
+        v.source = Source::Curl;
+        v.shown = Shown::Strength;
+        assert!((c.scalar(&v, p, 0.0) - length(want)).abs() < 1e-5);
+        v.shown = Shown::Divergence;
+        assert!((c.scalar(&v, p, 0.0) - (y + 2.0 * y * z)).abs() < 1e-5);
+    }
+
+    /// Where the terms cancel, nothing is left, not even rounding errors.
+    #[test]
+    fn no_curl_is_exactly_none() {
+        for field in [
+            ["x", "y", "z"],
+            ["1000 y z", "1000 x z", "1000 x y"],
+            ["x/r^3", "y/r^3", "z/r^3"],
+            ["cos(x) sin(y)", "sin(x) cos(y)", "1"],
+        ] {
+            let c = content(field, "0");
+            for i in 0..200 {
+                let p = [0.7, 1.3, 2.1].map(|k| 1.0 + 4.0 * (i as f64 * k).sin().abs());
+                assert_eq!(c.vector(Source::Curl, p, 0.0), [0.0; 3], "{field:?} {p:?}");
+            }
+        }
     }
 
     fn lay(parts: &[Part], v: &Vectors, f: impl Fn(Point) -> Point + Sync) -> Vec<Stroke> {

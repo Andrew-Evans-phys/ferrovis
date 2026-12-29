@@ -9,11 +9,12 @@ use crate::draw::solid;
 use crate::palette::{self, Rgb};
 use crate::script::{Event, FUNCTIONS, GROUPS, METHODS, Runner, Trouble};
 
-pub const EXAMPLES: [(&str, &str); 5] = [
+pub const EXAMPLES: [(&str, &str); 6] = [
     ("Orbit", include_str!("examples/orbit.rhai")),
     ("Moving slice", include_str!("examples/slices.rhai")),
     ("Ring of balls", include_str!("examples/ring.rhai")),
     ("Tour of looks", include_str!("examples/looks.rhai")),
+    ("Div and curl", include_str!("examples/calculus.rhai")),
     ("More waves", include_str!("examples/waves.rhai")),
 ];
 

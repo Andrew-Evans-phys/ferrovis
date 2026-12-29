@@ -134,7 +134,7 @@ impl Picture {
             };
             self.moved = false;
             // The source as well as the text makes it another field.
-            let field = 2 * view.edit + (v.source == Source::Gradient) as u64;
+            let field = 3 * view.edit + v.source as u64;
             self.crowd.replace(strokes, field, !steady);
             self.strokes = Some(key);
             self.mesh = None;
