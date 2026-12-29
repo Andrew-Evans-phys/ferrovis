@@ -84,6 +84,8 @@ fn frame(t) {                            // on every frame, until you stop it
   time. Undo takes back the whole run.
 - Changes appear when the script waits or ends. If it fails, those that had not
   appeared yet are dropped.
+- A position can be a list: `ball.move_to([3, 0, 2], 1.5)`, `ball.at(p)`, or
+  `ball.position = other.position`.
 - Formulas stay in quotes: `scene.f = "sin(x)"`.
 - Scripts cannot reach files or the network.
 
@@ -108,7 +110,11 @@ cut anything themselves.
 
 ## Vector fields
 
-Tick **Vector field** in the panel, or pick one from the Examples menu. The field
+**Function** and **Vector field**, at the top of the panel, switch each on or off.
+Tick both to see them together, such as `f` with its gradient. An example takes the
+place of what is shown, and never switches on both by itself.
+
+The field
 is either three components that you type (x, y and z), in the same notation as
 `f`, or the gradient of `f`.
 

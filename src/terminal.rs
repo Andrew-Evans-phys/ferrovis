@@ -13,7 +13,7 @@ use crate::document::Document;
 use crate::draw::solid;
 use crate::files::{self, show};
 use crate::palette;
-use crate::script::{Event, FUNCTIONS, GROUPS, METHODS, Runner};
+use crate::script::{Event, FUNCTIONS, GROUPS, METHODS, POSITION, Runner};
 use crate::slicebox::Preset;
 
 /// The commands that are not part of scripts.
@@ -344,6 +344,7 @@ fn options(text: &str, doc: &Document, folder: Option<&Path>) -> (usize, Vec<Str
             if !GROUPS.contains(&target) {
                 let methods = METHODS.iter().map(|(usage, _)| head(usage));
                 all.extend(methods.map(|n| format!("{target}.{n}(")));
+                all.push(format!("{target}.{}", POSITION.0));
             }
         }
     } else {
@@ -586,6 +587,10 @@ fn usages(list: &'static [(&str, &str)]) -> String {
     table(list.iter().map(|(a, b)| (a.to_string(), *b)))
 }
 
+fn setting_line((name, help): (&str, &str)) -> String {
+    format!("  {name}: a list of three numbers\n      {help}\n")
+}
+
 pub fn help(about: &str) -> String {
     let about = about.trim().trim_end_matches("()");
     if about.is_empty() {
@@ -613,7 +618,11 @@ pub fn help(about: &str) -> String {
             .iter()
             .filter(|(usage, _)| head(usage).starts_with("shape"));
         let get = table(get.map(|(a, b)| (a.to_string(), *b)));
-        return format!("For example s1.x = 2\n{settings}\n{}{get}", usages(METHODS));
+        let position = setting_line(POSITION);
+        return format!(
+            "For example s1.x = 2\n{settings}{position}\n{}{get}",
+            usages(METHODS)
+        );
     }
     let mut out = String::new();
     for s in SETTINGS {
@@ -626,7 +635,12 @@ pub fn help(about: &str) -> String {
         if let Some(s) = find(SHAPE, name) {
             out += &setting(&format!("s1.{name}"), s.kind, s.help);
         }
-        for (usage, help) in COMMANDS.iter().chain(FUNCTIONS).chain(METHODS) {
+        for (usage, help) in COMMANDS
+            .iter()
+            .chain(FUNCTIONS)
+            .chain(METHODS)
+            .chain([&POSITION])
+        {
             if head(usage) == name {
                 out += &format!("  {usage}\n      {help}\n");
             }
@@ -756,6 +770,7 @@ mod tests {
             ["s1.move_down(", "s1.move_to(", "s1.move_up("]
         );
         assert_eq!(find("ball.rad").1, ["ball.radius"]);
+        assert_eq!(find("ball.pos").1, ["ball.position"]);
         assert_eq!(find("add sp").1, ["sphere"]);
         assert_eq!(
             find("look.palette = \"vir"),
@@ -818,6 +833,7 @@ mod tests {
             );
         }
         assert!(help("shape").contains("s1.x") && help("functions").contains("animate"));
+        assert!(help("position").contains(POSITION.1) && help("shape").contains(POSITION.1));
         assert!(help("nonsense").contains("nothing called"));
         assert_eq!(readable("s1.x = 1.23456789;"), "s1.x = 1.2346;");
         assert!(
