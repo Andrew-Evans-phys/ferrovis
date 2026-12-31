@@ -17,7 +17,7 @@ use crate::script::{Event, FUNCTIONS, GROUPS, METHODS, POSITION, Runner};
 use crate::slicebox::Preset;
 
 /// The commands that are not part of scripts.
-const COMMANDS: &[(&str, &str)] = &[
+pub const COMMANDS: &[(&str, &str)] = &[
     ("help look", "All about a group, a setting or a command"),
     ("look", "The settings of a group now. Also s1, s2 and so on"),
     ("f = x^2 - y", "Another function"),
@@ -25,6 +25,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("new", "Starts a new scene"),
     ("open Name", "Opens a saved scene"),
     ("save Name", "Saves the scene"),
+    ("export Name", "Makes an MP4 or a GIF of the scene"),
     ("edit Name", "Opens a script in the editor"),
     (
         "run Name",
@@ -48,6 +49,7 @@ pub enum Ask {
     New,
     Open(String),
     Save(String),
+    Export(String),
     Edit(String),
     Run(String),
     Stop,
@@ -356,7 +358,7 @@ fn options(text: &str, doc: &Document, folder: Option<&Path>) -> (usize, Vec<Str
                 all.extend((1..=doc.parts.len()).map(|n| format!("s{n}")));
             }
             ["add"] => all = presets.map(str::to_lowercase).into(),
-            ["open" | "save"] => all = scenes(),
+            ["open" | "save" | "export"] => all = scenes(),
             ["run" | "edit"] => all = scripts(),
             ["help"] => {
                 all = own(&GROUPS);
@@ -403,6 +405,7 @@ pub fn understand(line: &str) -> Result<Ask, String> {
     for (name, ask) in [
         ("open", Ask::Open as fn(String) -> Ask),
         ("save", Ask::Save),
+        ("export", Ask::Export),
         ("edit", Ask::Edit),
         ("run", Ask::Run),
         ("help", Ask::Help),
@@ -550,8 +553,11 @@ fn add(words: &[&str]) -> Result<String, String> {
     Ok(out + " it }")
 }
 
-fn range(kind: Kind) -> String {
+pub fn range(kind: Kind) -> String {
     match kind {
+        Kind::Number { min, .. } if min.is_infinite() => "any number".into(),
+        // Nobody gets to the other end.
+        Kind::Number { min, max } if max >= 1e300 => format!("from {min}"),
         Kind::Bool => "true or false".into(),
         Kind::Number { min, max } => format!("{} to {}", round(min), round(max)),
         Kind::Share => "0 to 1".into(),

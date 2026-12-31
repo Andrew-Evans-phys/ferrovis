@@ -634,6 +634,17 @@ impl StageRenderer {
         }
     }
 
+    /// The same into a texture, for a picture that is not on screen.
+    pub fn paint_into(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        key: u64,
+    ) {
+        let mut pass = begin(encoder, target, None, true, "block_export");
+        self.paint(&mut pass, key);
+    }
+
     fn make_targets(&self, device: &wgpu::Device, size: [u32; 2]) -> Targets {
         let tex = |w: u32, h: u32, format, label| {
             device

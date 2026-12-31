@@ -106,6 +106,11 @@ impl Default for Vectors {
 }
 
 impl Vectors {
+    /// Whether pulses run along streamlines.
+    pub fn flows(&self) -> bool {
+        self.on && self.flow && self.draws(Drawn::Streamlines)
+    }
+
     pub fn draws(&self, what: Drawn) -> bool {
         [self.inside, self.surface].contains(&Some(what))
     }
@@ -145,7 +150,7 @@ impl Content {
         }
     }
 
-    /// [k][i]: how component i changes along axis k. The step is wider than the
+    /// `[k][i]`: how component i changes along axis k. The step is wider than the
     /// gradient's own, or its rounding errors would show.
     fn change(&self, source: Source, p: Point, t: f64) -> [Point; 3] {
         slopes(p, 1e-3, |q| self.vector(source, q, t))

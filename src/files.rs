@@ -35,11 +35,20 @@ pub fn list(folder: &Path) -> Vec<String> {
 
 /// The file of a scene, if its name can be one.
 fn file(folder: &Path, name: &str) -> Result<PathBuf, String> {
+    named(folder, name, ENDING)
+}
+
+/// Where an export goes.
+pub fn export(folder: &Path, name: &str, ending: &str) -> Result<PathBuf, String> {
+    named(&folder.join("Exports"), name, ending)
+}
+
+fn named(folder: &Path, name: &str, ending: &str) -> Result<PathBuf, String> {
     let fine = |c: char| c.is_alphanumeric() || " -_".contains(c);
     if name.trim() != name || name.is_empty() || name.len() > 100 || !name.chars().all(fine) {
         return Err("A name has letters, digits, spaces, - and _".into());
     }
-    Ok(folder.join(format!("{name}.{ENDING}")))
+    Ok(folder.join(format!("{name}.{ending}")))
 }
 
 pub fn exists(folder: &Path, name: &str) -> bool {
