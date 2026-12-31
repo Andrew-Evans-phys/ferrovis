@@ -63,6 +63,12 @@ const PANEL: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::B
 const SCRIPT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::E);
 const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
 
+/// Drawn by `icon/icon.py`.
+fn icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../icon/icon.png"))
+        .expect("icon.png is a PNG")
+}
+
 fn main() -> eframe::Result {
     // `cargo run -- "sin(x*y)"` starts with that function.
     let typed = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
@@ -70,6 +76,7 @@ fn main() -> eframe::Result {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
             .with_title("Ferrovis")
+            .with_icon(icon())
             .with_inner_size([1340.0, 860.0]),
         ..Default::default()
     };
@@ -1191,6 +1198,16 @@ mod tests {
             }
             (0..3).for_each(|k| self.vector_changed(k));
         }
+    }
+
+    #[test]
+    fn the_icon_is_square_with_empty_corners() {
+        let icon = icon();
+        assert_eq!((icon.width, icon.height), (512, 512));
+        // macOS adds the color of clear pixels to what is behind them.
+        let mut clear = icon.rgba.chunks(4).filter(|p| p[3] == 0).peekable();
+        assert!(clear.peek().is_some());
+        assert!(clear.all(|p| p == [0; 4]));
     }
 
     #[test]
