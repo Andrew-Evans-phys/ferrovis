@@ -9,6 +9,7 @@ in `src` also starts with what it is for, and `cargo doc --open
 - [One list of settings](#one-list-of-settings)
 - [How scripts run](#how-scripts-run)
 - [How a movie is made](#how-a-movie-is-made)
+- [Making the Mac app](#making-the-mac-app)
 - [The files](#the-files)
 - [Common changes](#common-changes)
 
@@ -113,6 +114,23 @@ shaders as the window, so the two can't differ.
 An unfinished file is hidden and called `.name.draft`. It gets its real name when it
 is complete, and is removed if you cancel.
 
+## Making the Mac app
+
+```sh
+package/mac.sh
+```
+
+This builds `Ferrovis.app`, and a zip of it to hand out, in `target/package`. The
+version comes from `Cargo.toml`. It needs macOS 11 or later and is for the kind of Mac
+it was built on; the script says how to build for both kinds.
+
+`package/licenses.py` collects the license notices of every library that is built in,
+which have to go with the app. It stops if it finds a license without a text.
+
+The app has no Apple certificate, so macOS refuses to open a downloaded copy at first.
+To open it anyway: try once, then go to System Settings, Privacy & Security, and
+choose Open Anyway. A copy that you built yourself opens right away.
+
 ## The files
 
 | File | Job |
@@ -178,7 +196,8 @@ joins. The cost grows with the square of each.
 **The size of the world:** `REACH`, `MOVE_LIMIT`, `THIN` and the presets in
 `slicebox.rs`, and the camera's `distance` in `camera.rs`.
 
-**The icon:** `icon/icon.py` draws `icon/icon.png`.
+**The icon:** `icon/icon.py` draws `icon/icon.png` for the window and `icon/icon.icns`
+for the Mac app.
 
 ## Where it comes from
 

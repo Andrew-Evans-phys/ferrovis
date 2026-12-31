@@ -26,8 +26,11 @@ There is no download yet. To build it, install Rust from <https://rustup.rs>, th
 cargo run --release --locked
 ```
 
-The first build takes a while, later ones only seconds. It is made and tested on macOS. Windows and
-Linux are untested, and have no MP4 export.
+The first build takes a while, later ones only seconds. On a Mac, `package/mac.sh`
+makes an app for the Applications folder, in `target/package`.
+
+Ferrovis is made and tested on macOS. Windows and Linux are untested, and have no MP4
+export.
 
 ## First steps
 
