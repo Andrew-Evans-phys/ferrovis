@@ -8,7 +8,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -299,6 +299,43 @@ pub fn run_once(
     Ok(doc)
 }
 
+/// The frames of a script, taken at even steps of its own clock, however long
+/// it works on each.
+pub struct Film {
+    /// Seconds between frames.
+    pub step: f64,
+    /// Gets every frame, and says whether to go on.
+    pub show: Box<dyn FnMut(&Document) -> bool>,
+    /// Set this to stop a script that shows nothing.
+    pub cancel: Arc<AtomicBool>,
+}
+
+/// Runs a script from its start for a film, until `show` wants no more. When the
+/// script has ended, its last scene goes on.
+pub fn film(
+    text: String,
+    library: Vec<String>,
+    doc: Document,
+    film: Film,
+) -> std::result::Result<(), Trouble> {
+    let host = Host::new(doc, None);
+    host.borrow_mut().film = Some(film);
+    let engine = engine(&host);
+    let job = Job {
+        run: 0,
+        text,
+        library,
+    };
+    let (mut scope, mut functions) = (Scope::new(), AST::empty());
+    let ran = run(&engine, &host, &mut scope, &mut functions, &job, false);
+    if host.borrow().ended {
+        return Ok(());
+    }
+    let _ = ran?;
+    while host.borrow_mut().pass(1.0).is_ok() {}
+    Ok(())
+}
+
 fn run(
     engine: &Engine,
     host: &Rc<RefCell<Host>>,
@@ -415,6 +452,10 @@ struct Host {
     now: f64,
     /// How many more frames, without a screen.
     frames: usize,
+    film: Option<Film>,
+    /// How many frames of the film there are, and whether it wants no more.
+    shown: u64,
+    ended: bool,
     random: u64,
 }
 
@@ -448,6 +489,9 @@ impl Host {
             start: Instant::now(),
             now: 0.0,
             frames: 0,
+            film: None,
+            shown: 0,
+            ended: false,
             random: 0x2545_F491_4F6C_DD1D,
         }))
     }
@@ -479,11 +523,31 @@ impl Host {
         Ok(())
     }
 
+    /// Lets time pass without a screen. A film gets the frames in it.
+    fn pass(&mut self, seconds: f64) -> Result<()> {
+        let end = self.now + seconds.max(0.0);
+        if let Some(film) = &mut self.film {
+            // Not the one at the very end: more may change before it.
+            while (self.shown as f64) * film.step < end - 1e-9 {
+                if !(film.show)(&self.doc) {
+                    self.ended = true;
+                    return Err(stop());
+                }
+                self.shown += 1;
+                if self.doc.playing {
+                    self.doc.t += film.step;
+                    self.base.t = self.doc.t;
+                }
+            }
+        }
+        self.now = end;
+        Ok(())
+    }
+
     fn wait(&mut self, seconds: f64) -> Result<()> {
         self.exchange()?;
         let Some(link) = &self.link else {
-            self.now += seconds.max(0.0);
-            return Ok(());
+            return self.pass(seconds);
         };
         let start = Instant::now();
         loop {
@@ -502,8 +566,9 @@ impl Host {
     /// Shows the changes and waits until they have been drawn.
     fn next_frame(&mut self) -> Result<()> {
         let Some(link) = &self.link else {
-            self.now += 1.0 / 60.0;
-            return self.exchange();
+            self.exchange()?;
+            let step = self.film.as_ref().map_or(1.0 / 60.0, |f| f.step);
+            return self.pass(step);
         };
         let shared = link.shared.clone();
         let before = *lock(&shared.frames);
@@ -517,7 +582,7 @@ impl Host {
 
     /// Whether to call `frame` again.
     fn more_frames(&mut self) -> bool {
-        if self.link.is_some() {
+        if self.link.is_some() || self.film.is_some() {
             return true;
         }
         let more = self.frames > 0;
@@ -712,11 +777,15 @@ fn engine(host: &Rc<RefCell<Host>>) -> Engine {
     }
 
     let link = host.borrow().link.as_ref().map(|l| (l.live.clone(), l.run));
-    e.on_progress(move |count| match &link {
-        Some((live, run)) => {
+    let cancel = host.borrow().film.as_ref().map(|f| f.cancel.clone());
+    e.on_progress(move |count| match (&link, &cancel) {
+        (_, Some(cancel)) => {
+            (count % 256 == 0 && cancel.load(Ordering::SeqCst)).then_some(Dynamic::UNIT)
+        }
+        (Some((live, run)), _) => {
             (count % 256 == 0 && live.load(Ordering::SeqCst) != *run).then_some(Dynamic::UNIT)
         }
-        None => (count > 20_000_000).then(|| "This takes too long".into()),
+        _ => (count > 20_000_000).then(|| "This takes too long".into()),
     });
     let say_it = with!(h, move |text: &str| {
         let h = h.borrow();
@@ -1143,6 +1212,52 @@ mod tests {
     }
 
     /// Lets a runner go on until it is done, or for two seconds.
+    #[test]
+    fn a_film_has_even_frames() {
+        let film_of = |text: &str, count: usize| {
+            let frames = Rc::new(RefCell::new(Vec::new()));
+            let got = frames.clone();
+            let made = Film {
+                step: 0.1,
+                show: Box::new(move |d| {
+                    let mut got = got.borrow_mut();
+                    got.push((d.parts[0].shape.center[0], d.t));
+                    got.len() < count
+                }),
+                cancel: Arc::default(),
+            };
+            film(text.into(), Vec::new(), Document::default(), made).unwrap();
+            frames.take()
+        };
+        let near = |got: Vec<(f64, f64)>, want: &[(f64, f64)]| {
+            let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+            let same = got.len() == want.len()
+                && (got.iter().zip(want)).all(|(g, w)| close(g.0, w.0) && close(g.1, w.1));
+            assert!(same, "{got:?}");
+        };
+        // From the start, and by the clock of the film.
+        near(
+            film_of("fn frame(t) { s1.x = t; }", 3),
+            &[(0.0, 0.0), (0.1, 0.0), (0.2, 0.0)],
+        );
+        // A script that ends leaves its last scene, whose clock goes on.
+        near(
+            film_of("s1.x = 1; wait(0.2); s1.x = 2; scene.playing = true;", 4),
+            &[(1.0, 0.0), (1.0, 0.0), (2.0, 0.0), (2.0, 0.1)],
+        );
+    }
+
+    #[test]
+    fn a_film_can_be_stopped() {
+        let made = Film {
+            step: 0.1,
+            show: Box::new(|_| true),
+            cancel: Arc::new(AtomicBool::new(true)),
+        };
+        let e = film("loop {}".into(), Vec::new(), Document::default(), made);
+        assert_eq!(e.unwrap_err().text, "Stopped");
+    }
+
     fn finish(r: &mut Runner, mut also: impl FnMut()) -> Vec<Event> {
         let mut out = Vec::new();
         let start = Instant::now();

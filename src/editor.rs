@@ -85,6 +85,11 @@ impl Editor {
         self.trouble = None;
     }
 
+    /// Whether the script in the editor runs, or ran last.
+    pub fn ran_this(&self) -> bool {
+        self.ran == self.text
+    }
+
     /// Whether an example runs, or ran last.
     pub fn ran_example(&self) -> bool {
         EXAMPLES.iter().any(|e| e.1 == self.ran)
@@ -99,7 +104,7 @@ impl Editor {
     pub fn hear(&mut self, event: &Event) {
         match event {
             // Not if the line is not here any more.
-            Event::Trouble(t) if self.ran == self.text => self.trouble = Some(t.clone()),
+            Event::Trouble(t) if self.ran_this() => self.trouble = Some(t.clone()),
             _ => {}
         }
     }

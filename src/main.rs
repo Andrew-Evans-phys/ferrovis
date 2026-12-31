@@ -15,6 +15,7 @@ mod document;
 mod draw;
 mod dual;
 mod editor;
+mod export;
 mod expr;
 mod fade;
 mod field;
@@ -22,9 +23,12 @@ mod files;
 mod fog;
 mod handles;
 mod mesh;
+mod movie;
 mod palette;
 mod panel;
 mod parallel;
+#[cfg(test)]
+mod reference;
 mod scene;
 mod script;
 mod slicebox;
@@ -32,27 +36,31 @@ mod stage;
 mod style;
 mod surface;
 mod terminal;
+mod values;
 mod vectors;
 mod waves;
 
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers, PointerButton, Rect, Sense};
+use eframe::egui_wgpu::wgpu;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use block::{Picture, View};
+use block::Picture;
 use command::Action;
 use document::{Document, History};
 use editor::{Editor, Next, Wish};
+use export::{Export, Order};
 use expr::Expr;
-use field::{EXAMPLES, Scale};
+use field::EXAMPLES;
+use movie::{FORMATS, Format};
 use scene::Field;
 use script::{Event, Runner, Shared, Trouble};
-use slicebox::{Handle, REACH};
+use slicebox::Handle;
 use stage::{StageCallback, StageRenderer};
 use terminal::{Ask, Terminal, Tone};
-use vectors::{Content, Drawn, Shown, Source, Vectors};
+use values::Values;
 
 const UNDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
 const REDO: KeyboardShortcut =
@@ -63,6 +71,12 @@ const PANEL: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::B
 const SCRIPT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::E);
 const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
 
+/// Drawn by `icon/icon.py`.
+fn icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../icon/icon.png"))
+        .expect("icon.png is a PNG")
+}
+
 fn main() -> eframe::Result {
     // `cargo run -- "sin(x*y)"` starts with that function.
     let typed = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
@@ -70,6 +84,7 @@ fn main() -> eframe::Result {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
             .with_title("Ferrovis")
+            .with_icon(icon())
             .with_inner_size([1340.0, 860.0]),
         ..Default::default()
     };
@@ -83,7 +98,10 @@ fn main() -> eframe::Result {
             let gpu = cc.wgpu_render_state.as_ref().ok_or("needs wgpu")?;
             let stage = StageRenderer::new(&gpu.device, gpu.target_format);
             gpu.renderer.write().callback_resources.insert(stage);
-            let mut app = App::default();
+            let mut app = App {
+                gpu: Some((gpu.device.clone(), gpu.queue.clone())),
+                ..Default::default()
+            };
             let ctx = cc.egui_ctx.clone();
             app.shared.wake_with(move || ctx.request_repaint());
             if !typed.is_empty() {
@@ -99,6 +117,17 @@ fn main() -> eframe::Result {
 enum File {
     Scene,
     Script,
+}
+
+/// What you choose for an export. It stays for the next one.
+struct Choice {
+    name: String,
+    format: Format,
+    height: u32,
+    seconds: f64,
+    turn: bool,
+    play: bool,
+    script: bool,
 }
 
 struct App {
@@ -127,16 +156,8 @@ struct App {
     vector_text: [String; 3],
     vector_errors: [Option<String>; 3],
 
-    /// The functions that are drawn, and what of the document they and the
-    /// ranges were made from.
-    content: Content,
-    made_from: Option<MadeFrom>,
-    /// Counts the changes of the functions.
-    edit: u64,
-    /// The range of the vector field's strength.
-    strength: Scale,
-    /// What is shown but 0 everywhere, so that you don't wonder.
-    zero: Option<&'static str>,
+    /// The functions that are drawn, and their ranges.
+    values: Values,
     /// The clock of the pulses on streamlines.
     flow: f64,
 
@@ -146,6 +167,15 @@ struct App {
     name: Option<String>,
     /// What is being saved, and the name being typed for it.
     saving: Option<(File, String)>,
+    /// What to export, whether you are being asked, and the export on its way.
+    choice: Choice,
+    choosing: bool,
+    export: Option<Export>,
+    gpu: Option<(wgpu::Device, wgpu::Queue)>,
+    /// The size of the picture on screen, in points.
+    size: egui::Vec2,
+    /// The scene from which the script in the editor started.
+    before: Option<Document>,
     /// Something to tell, and for how many seconds more.
     note: Option<(String, f64)>,
 
@@ -153,35 +183,33 @@ struct App {
     picture: Picture,
 }
 
-/// The functions, and what decides which range to measure.
-#[derive(PartialEq)]
-struct MadeFrom {
-    text: [String; 4],
-    shown: (bool, Source, Shown),
-    auto: bool,
-}
-
 impl Default for App {
     fn default() -> Self {
         let doc = Document::default();
-        let parse = |text: &String| Expr::parse(text).expect("the examples parse");
         let mut app = App {
             text: doc.f.clone(),
             error: None,
             vector_text: doc.field.clone(),
             vector_errors: [const { None }; 3],
-            content: Content {
-                function: parse(&doc.f),
-                typed: doc.field.each_ref().map(parse),
-            },
-            made_from: None,
-            edit: 0,
-            strength: Scale { max: 1.0 },
-            zero: None,
+            values: Values::new(&doc),
             flow: 0.0,
             folder: files::folder(),
             name: None,
             saving: None,
+            choice: Choice {
+                name: String::new(),
+                format: FORMATS[0],
+                height: 720,
+                seconds: 6.0,
+                turn: false,
+                play: true,
+                script: false,
+            },
+            choosing: false,
+            export: None,
+            gpu: None,
+            size: egui::vec2(16.0, 9.0),
+            before: None,
             note: None,
             grab: None,
             picture: Picture::default(),
@@ -229,58 +257,15 @@ fn dialog(title: &str) -> egui::Window<'_> {
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
 }
 
-/// The color range of what the surface shows.
-fn measure(c: &Content, v: &Vectors) -> Scale {
-    // With nothing shown, it is f that was, or will be next.
-    let on = v.on && v.shown != Shown::Nothing;
-    let v = &Vectors { on, ..*v };
-    Scale::measure(&|p, t| c.scalar(v, p, t), REACH, moments(c, v))
-}
-
-/// The range of the vector field's strength, near the origin: many fields
-/// grow or fade a lot farther out.
-fn strength(c: &Content, v: &Vectors) -> Scale {
-    let shown = Shown::Strength;
-    let v = Vectors {
-        on: true,
-        shown,
-        ..*v
-    };
-    Scale::measure(&|p, t| c.scalar(&v, p, t), 5.0, moments(c, &v))
-}
-
-/// Says so if what is shown is 0 (almost) everywhere.
-fn zero(c: &Content, v: &Vectors) -> Option<&'static str> {
-    let vanishes = |shown| {
-        let v = Vectors { shown, ..*v };
-        // The scale of nothing but zeros is 1.
-        let some = |p, t| if c.scalar(&v, p, t) == 0.0 { 0.0 } else { 2.0 };
-        Scale::measure(&some, 5.0, moments(c, &v)).max == 1.0
-    };
-    match v.shown {
-        _ if !v.on => None,
-        _ if v.source == Source::Curl && vanishes(Shown::Strength) => {
-            Some("The curl is 0 everywhere")
-        }
-        Shown::Divergence if vanishes(v.shown) => Some("The divergence is 0 everywhere"),
-        Shown::Curl if vanishes(v.shown) => Some("The curl is 0 everywhere"),
-        _ => None,
-    }
-}
-
-/// When to measure. A function of time is sampled at a few uneven moments,
-/// because at t = 0 alone something like x·sin(t) is zero everywhere.
-fn moments(c: &Content, v: &Vectors) -> &'static [f64] {
-    if c.uses_time(v) {
-        &[0.0, 0.7, 1.6, 2.9, 4.4]
-    } else {
-        &[0.0]
-    }
-}
-
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.show(ui);
+    }
+
+    fn on_exit(&mut self) {
+        if let Some(export) = &self.export {
+            export.abandon();
+        }
     }
 }
 
@@ -301,7 +286,7 @@ impl App {
                         panel::shapes(ui, &mut self.doc);
                         if self.doc.vectors.on {
                             ui.separator();
-                            panel::vectors(ui, &mut self.doc, self.strength.max);
+                            panel::vectors(ui, &mut self.doc, self.values.strength.max);
                         }
                         ui.separator();
                         panel::appearance(ui, &mut self.doc);
@@ -321,6 +306,8 @@ impl App {
             .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
             .show(ui, |ui| self.stage(ui));
         self.save_window(ui.ctx());
+        self.export_window(ui.ctx());
+        self.export_progress(ui.ctx());
         self.closing(ui.ctx());
         // A drag or some typing is one step, once it is over. So is a script.
         let busy = ui.input(|i| i.pointer.any_down()) || ui.ctx().egui_wants_keyboard_input();
@@ -441,6 +428,10 @@ impl App {
             }
             Ask::Open(name) => self.open(&name).map(|_| format!("Opened {name}")),
             Ask::Save(name) => self.save_from_terminal(name),
+            Ask::Export(name) => {
+                self.ask_export(name);
+                Ok(String::new())
+            }
             Ask::Stop if self.halt() => Ok("Stopped".into()),
             Ask::Stop => Err("Nothing is running".into()),
             Ask::Files => Ok(self.list_files()),
@@ -484,6 +475,7 @@ impl App {
     fn run_script(&mut self, text: String) {
         self.editor.runner.stop();
         let library = self.before_running();
+        self.before = Some(self.doc.clone());
         self.editor.run(text, library);
     }
 
@@ -680,6 +672,7 @@ impl App {
         self.halt();
         self.settle();
         self.doc = Document::default();
+        self.before = None;
         self.name = None;
         self.replaced();
         self.history.settle(&self.doc);
@@ -715,33 +708,7 @@ impl App {
 
     /// Brings the functions and ranges up to date with the document.
     fn refresh(&mut self) {
-        let v = &{ self.doc.vectors };
-        let d = &mut self.doc;
-        let [x, y, z] = d.field.clone();
-        let now = MadeFrom {
-            text: [d.f.clone(), x, y, z],
-            shown: (v.on, v.source, v.shown),
-            auto: d.auto_range,
-        };
-        if self.made_from.as_ref() == Some(&now) {
-            return;
-        }
-        if self.made_from.as_ref().is_none_or(|m| m.text != now.text) {
-            self.edit += 1;
-            let c = &mut self.content;
-            let all = std::iter::once(&mut c.function).chain(&mut c.typed);
-            for (f, text) in all.zip(&now.text) {
-                if let Ok(new) = Expr::parse(text) {
-                    *f = new;
-                }
-            }
-        }
-        if d.auto_range {
-            d.range = measure(&self.content, v).max;
-        }
-        self.strength = strength(&self.content, v);
-        self.zero = zero(&self.content, v);
-        self.made_from = Some(now);
+        self.values.refresh(&mut self.doc);
     }
 
     /// Shows an example. It takes the place of what is shown: only you switch on
@@ -814,6 +781,7 @@ impl App {
         self.halt();
         self.settle();
         self.doc = doc;
+        self.before = None;
         self.replaced();
         self.history.settle(&self.doc);
     }
@@ -895,6 +863,165 @@ impl App {
         }
     }
 
+    /// Opens the window for an export, with what makes sense for this scene.
+    fn ask_export(&mut self, name: String) {
+        if self.export.is_some() {
+            return self.tell("One export at a time");
+        }
+        let timed = self.values.content.uses_time(&self.doc.vectors);
+        let c = &mut self.choice;
+        c.script = self.editor.runner.running();
+        // Something has to move.
+        c.turn = !c.script && !timed && !self.doc.vectors.flows();
+        c.play = timed;
+        let named = || self.name.clone().unwrap_or_else(|| "Untitled".into());
+        c.name = if name.is_empty() { named() } else { name };
+        self.choosing = true;
+    }
+
+    fn export_window(&mut self, ctx: &egui::Context) {
+        if !self.choosing {
+            return;
+        }
+        let Some(folder) = self.folder.clone() else {
+            self.choosing = false;
+            return self.tell("There is no home folder to export to");
+        };
+        let timed = self.values.content.uses_time(&self.doc.vectors);
+        let script = !self.editor.text.trim().is_empty();
+        let c = &mut self.choice;
+        let (mut export, mut cancel) = (false, false);
+        dialog("Export").show(ctx, |ui| {
+            egui::Grid::new("export").num_columns(2).show(ui, |ui| {
+                ui.label("Name");
+                ui.add(egui::TextEdit::singleline(&mut c.name).desired_width(200.0));
+                ui.end_row();
+                if FORMATS.len() > 1 {
+                    ui.label("Format");
+                    ui.horizontal(|ui| {
+                        for &f in FORMATS {
+                            ui.selectable_value(&mut c.format, f, f.ending().to_uppercase());
+                        }
+                    });
+                    ui.end_row();
+                }
+                ui.label("Height");
+                ui.horizontal(|ui| {
+                    for h in [480, 720, 1080] {
+                        ui.selectable_value(&mut c.height, h, h.to_string());
+                    }
+                });
+                ui.end_row();
+                ui.label("Length");
+                let length = egui::DragValue::new(&mut c.seconds).range(0.5..=60.0);
+                ui.add(length.speed(0.1).max_decimals(1).suffix(" s"));
+                ui.end_row();
+            });
+            ui.checkbox(&mut c.turn, "Turn around the scene once");
+            if script {
+                ui.checkbox(&mut c.script, "Run the script from its start")
+                    .on_hover_text("The one in the editor");
+            }
+            if timed && !(script && c.script) {
+                ui.checkbox(&mut c.play, "Let time run");
+            }
+            let path = files::export(&folder, c.name.trim(), c.format.ending());
+            match &path {
+                Ok(p) if p.exists() => ui.weak("This replaces the file of that name."),
+                Ok(_) => ui.weak("Goes into the folder Ferrovis/Exports."),
+                Err(e) => ui.weak(e),
+            };
+            ui.horizontal(|ui| {
+                let there = path.as_ref().is_ok_and(|p| p.exists());
+                let button = egui::Button::new(if there { "Replace" } else { "Export" });
+                export = ui.add_enabled(path.is_ok(), button).clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+            cancel |= ui.input(|i| i.key_pressed(Key::Escape));
+        });
+        self.choosing = !(export || cancel);
+        if export {
+            self.start_export(ctx, &folder);
+        }
+    }
+
+    fn start_export(&mut self, ctx: &egui::Context, folder: &std::path::Path) {
+        let c = &self.choice;
+        let Ok(path) = files::export(folder, c.name.trim(), c.format.ending()) else {
+            return;
+        };
+        let Some(gpu) = self.gpu.clone() else {
+            return;
+        };
+        let script = c.script && !self.editor.text.trim().is_empty();
+        let order = Order {
+            doc: self.export_from(script),
+            script: script.then(|| {
+                let library = files::library(self.folder.as_deref());
+                (self.editor.text.clone(), library)
+            }),
+            path,
+            format: c.format,
+            view: self.size,
+            height: c.height,
+            seconds: c.seconds,
+            turn: c.turn,
+            play: c.play,
+        };
+        let ctx = ctx.clone();
+        self.export = Some(Export::start(order, gpu, move || ctx.request_repaint()));
+    }
+
+    /// The scene on screen. Or, for a script that has changed it, the one from
+    /// which that started, seen from where you are now.
+    fn export_from(&self, script: bool) -> Document {
+        match &self.before {
+            Some(before) if script && self.editor.ran_this() => Document {
+                camera: self.doc.camera,
+                ..before.clone()
+            },
+            _ => self.doc.clone(),
+        }
+    }
+
+    /// How far the export is, over the picture.
+    fn export_progress(&mut self, ctx: &egui::Context) {
+        let Some(export) = &self.export else {
+            return;
+        };
+        if let Some(result) = export.result() {
+            let path = export.path.display().to_string();
+            self.export = None;
+            match result {
+                Ok(()) => {
+                    let text = format!("Exported to {path}");
+                    self.terminal.say(Tone::Plain, &text);
+                    self.tell(text);
+                }
+                Err(e) => {
+                    self.terminal.say(Tone::Trouble, &e);
+                    self.tell(e);
+                }
+            }
+            return;
+        }
+        egui::Window::new("Exporting")
+            .title_bar(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -16.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let done = export.progress();
+                    let text = if done < 1.0 { "Exporting" } else { "Finishing" };
+                    let bar = egui::ProgressBar::new(done).desired_width(220.0);
+                    ui.add(bar.text(text));
+                    if ui.button("Cancel").clicked() {
+                        export.cancel();
+                    }
+                });
+            });
+    }
+
     fn scene_menu(&mut self, ui: &mut egui::Ui) {
         ui.menu_button("Scene", |ui| {
             if ui.button("New").clicked() {
@@ -907,6 +1034,10 @@ impl App {
             }
             if ui.button("Save as…").clicked() {
                 self.saving = Some((File::Scene, String::new()));
+            }
+            let export = egui::Button::new("Export…");
+            if ui.add_enabled(self.export.is_none(), export).clicked() {
+                self.ask_export(String::new());
             }
             let script = egui::Button::new("Edit as script")
                 .shortcut_text(ui.ctx().format_shortcut(&SCRIPT));
@@ -1019,7 +1150,7 @@ impl App {
                 self.panel = !self.panel;
             }
             ui.label("f =");
-            let timed = self.content.uses_time(&self.doc.vectors);
+            let timed = self.values.content.uses_time(&self.doc.vectors);
             let room = if timed { 190.0 } else { 0.0 };
             let field = egui::TextEdit::singleline(&mut self.text)
                 .id_salt("function")
@@ -1119,31 +1250,21 @@ impl App {
         self.refresh();
         let passed = ui.input(|i| i.stable_dt).min(0.1) as f64;
         let v = &self.doc.vectors;
-        if self.doc.playing && self.content.uses_time(v) {
+        if self.doc.playing && self.values.content.uses_time(v) {
             self.doc.t += passed;
             ui.ctx().request_repaint();
         }
-        if v.on && v.flow && v.draws(Drawn::Streamlines) {
+        if v.flows() {
             self.flow += passed;
             ui.ctx().request_repaint();
         }
 
+        self.size = rect.size();
         let ppp = ui.ctx().pixels_per_point();
         let (size, seconds) = (rect.size(), passed as f32);
         let d = &self.doc;
-        let view = View {
-            parts: d.parts.clone(),
-            camera: d.camera,
-            style: d.style,
-            t: d.t,
-            scale: Scale { max: d.range },
-            edit: self.edit,
-            vectors: d.vectors,
-            strength: self.strength,
-            flow: self.flow,
-            times: moments(&self.content, &d.vectors),
-        };
-        let mesh = (self.picture).update(&view, size, ppp, &self.content, seconds);
+        let view = self.values.view(d, self.flow);
+        let mesh = (self.picture).update(&view, size, ppp, &self.values.content, seconds);
         if self.picture.moving {
             ui.ctx().request_repaint();
         }
@@ -1169,7 +1290,7 @@ impl App {
             painter.text(corner, egui::Align2::LEFT_TOP, text, font, color);
             *left -= passed;
             ui.ctx().request_repaint();
-        } else if let Some(text) = self.zero {
+        } else if let Some(text) = self.values.zero {
             let color = ui.visuals().weak_text_color();
             painter.text(corner, egui::Align2::LEFT_TOP, text, font, color);
         }
@@ -1181,7 +1302,9 @@ impl App {
 mod tests {
     use super::*;
     use crate::scene::Part;
-    use crate::slicebox::Preset;
+    use crate::slicebox::{Preset, REACH};
+    use crate::values::moments;
+    use crate::vectors::{Shown, Source};
 
     impl App {
         fn type_field(&mut self, text: [&str; 3]) {
@@ -1194,6 +1317,16 @@ mod tests {
     }
 
     #[test]
+    fn the_icon_is_square_with_empty_corners() {
+        let icon = icon();
+        assert_eq!((icon.width, icon.height), (512, 512));
+        // macOS adds the color of clear pixels to what is behind them.
+        let mut clear = icon.rgba.chunks(4).filter(|p| p[3] == 0).peekable();
+        assert!(clear.peek().is_some());
+        assert!(clear.all(|p| p == [0; 4]));
+    }
+
+    #[test]
     fn every_example_is_a_function_with_a_range() {
         for (name, text) in EXAMPLES {
             let mut app = App {
@@ -1202,7 +1335,7 @@ mod tests {
             };
             app.text_changed();
             assert_eq!(app.error, None, "{name}");
-            let value = app.content.function.eval([1.0, 2.0, 3.0], 0.5);
+            let value = app.values.content.function.eval([1.0, 2.0, 3.0], 0.5);
             assert!(value.is_finite(), "{name}");
             assert!(app.doc.range > 0.1, "{name}");
         }
@@ -1239,7 +1372,7 @@ mod tests {
         app.vector_text[1] = "4".into();
         app.vector_changed(1);
         assert!(app.vector_errors[1].is_none());
-        assert_eq!(app.strength.max, 5.0);
+        assert_eq!(app.values.strength.max, 5.0);
         // The surface can show the field instead of f.
         app.doc.vectors.shown = Shown::Strength;
         app.refresh();
@@ -1305,21 +1438,24 @@ mod tests {
     fn fields_without_a_curl() {
         let mut app = App::default();
         app.type_field(["x", "y", "z"]);
-        assert_eq!(app.zero, None);
+        assert_eq!(app.values.zero, None);
         app.doc.vectors.source = Source::Curl;
         app.refresh();
-        assert_eq!(app.zero, Some("The curl is 0 everywhere"));
+        assert_eq!(app.values.zero, Some("The curl is 0 everywhere"));
         // Mistakes in a field count while its curl is shown.
         app.type_field(["-y", "x", "0"]);
         assert_eq!(app.doc.vectors.source, Source::Curl);
-        assert_eq!((app.zero, app.strength.max.round()), (None, 2.0));
+        assert_eq!(
+            (app.values.zero, app.values.strength.max.round()),
+            (None, 2.0)
+        );
         app.vector_text[0] = "sin(".into();
         app.vector_changed(0);
         assert!(app.mistake().is_some());
         app.type_field(["-y", "x", "0"]);
         app.doc.vectors.shown = Shown::Divergence;
         app.refresh();
-        assert_eq!(app.zero, Some("The divergence is 0 everywhere"));
+        assert_eq!(app.values.zero, Some("The divergence is 0 everywhere"));
     }
 
     #[test]
@@ -1367,9 +1503,9 @@ mod tests {
             app.pick_scene(text);
             assert!(app.mistake().is_none() && app.name.is_none(), "{name}");
             assert_eq!(app.doc.camera, before.camera);
-            let (d, times) = (&app.doc, moments(&app.content, &app.doc.vectors));
+            let (d, times) = (&app.doc, moments(&app.values.content, &app.doc.vectors));
             assert_eq!(d.playing, times.len() > 1, "{name}");
-            let f = |p, t| app.content.function.eval(p, t);
+            let f = |p, t| app.values.content.function.eval(p, t);
             if d.style.density == style::Density::Points {
                 let plan = density::Plan::new(&d.parts, &d.style, times, f).unwrap();
                 for &t in times {
@@ -1492,12 +1628,12 @@ mod tests {
         assert!(app.doc.range > 100.0);
         app.undo();
         assert_eq!((&app.text, app.doc.range), (&text, range));
-        assert_eq!(app.content.function.eval([1.0; 3], 0.0), {
+        assert_eq!(app.values.content.function.eval([1.0; 3], 0.0), {
             Expr::parse(&text).unwrap().eval([1.0; 3], 0.0)
         });
         app.redo();
         assert_eq!(app.text, "100x");
-        assert_eq!(app.content.function.eval([1.0; 3], 0.0), 100.0);
+        assert_eq!(app.values.content.function.eval([1.0; 3], 0.0), 100.0);
     }
 
     #[test]
@@ -1518,7 +1654,7 @@ mod tests {
         app.history.settle(&app.doc);
         app.open("one").unwrap();
         assert_eq!(files::write(&app.doc), files::write(&saved));
-        assert_eq!((app.text.as_str(), app.strength.max), ("x y", 3.0));
+        assert_eq!((app.text.as_str(), app.values.strength.max), ("x y", 3.0));
         // Opening the wrong one can be undone.
         app.undo();
         assert_eq!(app.text, "z");
@@ -1867,7 +2003,7 @@ mod tests {
         frame(vec![button(false)]);
         frame(vec![egui::Event::Text("x^2 + t".into())]);
         assert_eq!(app.text, "x^2 + t");
-        assert_eq!(app.content.function.eval([3.0, 0.0, 0.0], 1.0), 10.0);
+        assert_eq!(app.values.content.function.eval([3.0, 0.0, 0.0], 1.0), 10.0);
         assert!(app.error.is_none());
     }
 }
