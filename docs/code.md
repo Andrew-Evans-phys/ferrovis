@@ -10,6 +10,7 @@ in `src` also starts with what it is for, and `cargo doc --open
 - [How scripts run](#how-scripts-run)
 - [How a movie is made](#how-a-movie-is-made)
 - [Making the Mac app](#making-the-mac-app)
+- [Checks and releases](#checks-and-releases)
 - [The files](#the-files)
 - [Common changes](#common-changes)
 
@@ -130,6 +131,22 @@ which have to go with the app. It stops if it finds a license without a text.
 The app has no Apple certificate, so macOS refuses to open a downloaded copy at first.
 To open it anyway: try once, then go to System Settings, Privacy & Security, and
 choose Open Anyway. A copy that you built yourself opens right away.
+
+## Checks and releases
+
+GitHub runs the formatter, the linter and the tests for every pull request, on Linux
+and Windows (`.github/workflows/checks.yml`). While the repository is private, the Mac
+is left out, because its minutes cost the most. To include it, start **Checks** by
+hand under Actions. Once the repository is public, it is always included.
+
+To release a version:
+
+1. Set `version` in `Cargo.toml`, run `cargo check` so that `Cargo.lock` follows, and
+   merge that into `main`.
+2. Tag it: `git switch main && git pull && git tag v0.1.0 && git push origin v0.1.0`.
+3. GitHub tests it, builds the Mac app and makes a draft of the release
+   (`.github/workflows/release.yml`). If the tag and `Cargo.toml` disagree, it stops.
+4. Read the draft under Releases, download the zip and try it, then publish it.
 
 ## The files
 
