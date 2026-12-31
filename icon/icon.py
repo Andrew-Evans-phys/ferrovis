@@ -1,11 +1,17 @@
-"""Draws icon.png, the app icon: a block with a ball cut out, wrapped in the contour lines of f.
+"""Draws the app icon: a block with a ball cut out, wrapped in the contour lines of f.
 
+Makes icon.png for the window and, on a Mac, icon.icns for the app in Finder.
 Run it from this folder: python3 icon.py (needs numpy, scipy and pillow).
 """
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
 import numpy as np
 from PIL import Image, ImageFilter
 from scipy.ndimage import distance_transform_edt as edt
-SIZE, N = 512, 2048
+N = 2048
 RIVER = [(-1, 0x3A93D6), (-1/3, 0x2FC79A), (1/3, 0xF5EC6E), (1, 0xE8743B)]
 def river(v):
     c = np.array([[(h >> s & 255)/255 for s in (16, 8, 0)] for _, h in RIVER])
@@ -80,7 +86,20 @@ def draw(freq=1.4, phase=(.3, .4, .2), wobble=.3, reach=2.0, levels=6, width=.02
     r = (q[..., 0]**2.4+q[..., 1]**2.4)**(1/2.4)-corner
     alpha = 1-smooth(-aa, aa, r)
     out = np.dstack([np.clip(img, 0, 1), alpha])
-    return Image.fromarray((out*255+.5).astype("uint8"), "RGBA").resize((SIZE, SIZE), Image.LANCZOS)
+    return Image.fromarray((out*255+.5).astype("uint8"), "RGBA")
+
+def main():
+    icon = draw()
+    size = lambda n: icon.resize((n, n), Image.LANCZOS)
+    size(512).save("icon.png", optimize=True)
+    if shutil.which("iconutil"):
+        with tempfile.TemporaryDirectory() as folder:
+            icons = Path(folder, "icon.iconset")
+            icons.mkdir()
+            for n in (16, 32, 128, 256, 512):
+                size(n).save(icons/f"icon_{n}x{n}.png")
+                size(2*n).save(icons/f"icon_{n}x{n}@2x.png")
+            subprocess.run(["iconutil", "-c", "icns", icons, "-o", "icon.icns"], check=True)
 
 if __name__ == "__main__":
-    draw().save("icon.png", optimize=True)
+    main()
