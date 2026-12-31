@@ -1,0 +1,38 @@
+name: Release
+
+# Pushing a tag such as v0.1.0 makes a draft of a release, with the Mac app in it.
+# Nobody else sees it until you publish it on GitHub.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare the tag with Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml says $version"
+            exit 1
+          fi
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - name: Test
+        run: cargo test --locked
+      - name: Make the app
+        run: package/mac.sh
+      - name: Make a draft of the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" target/package/*.zip \
+            --draft --verify-tag --generate-notes --title "Ferrovis ${GITHUB_REF_NAME#v}"
